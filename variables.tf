@@ -44,6 +44,11 @@ variable "external_ip" {
     condition     = var.create_external_ip == (var.external_ip == null)
     error_message = "Set either create_external_ip = true or external_ip."
   }
+
+  validation {
+    condition     = var.external_ip == null || can(cidrnetmask("${var.external_ip}/32"))
+    error_message = "Set an IPv4 address. With an empty text Google Cloud would pick an address that can change."
+  }
 }
 
 variable "create_external_ip" {
@@ -58,7 +63,7 @@ variable "machine_type" {
 }
 
 variable "image" {
-  description = "Boot image (Debian or Ubuntu). A change replaces the VM. Pin a version: a family gives a recreated VM the newest image."
+  description = "Boot image: a standard Ubuntu server image, not a minimal one. A change replaces the VM. Pin a version: a family gives a recreated VM the newest image."
   type        = string
 }
 
@@ -110,10 +115,15 @@ variable "route_priority" {
   description = "Equal in two gateways: both are active. Different: the lower number is active, the other one is the reserve."
   type        = number
   default     = 800
+
+  validation {
+    condition     = var.route_priority >= 0 && var.route_priority < 1000
+    error_message = "Use a number from 0 to 999. The default route of a network to the internet has 1000, it would win and clients would lose the internet."
+  }
 }
 
 variable "route_enabled" {
-  description = "false removes the routes (drain) and unlocks the VM. While true, a change that deletes or stops the VM fails."
+  description = "false removes the routes (drain) and unlocks the VM. While true, a change that deletes or stops the VM fails, see deletion_protection."
   type        = bool
   default     = true
 }
@@ -147,7 +157,7 @@ variable "extra_startup_script" {
 }
 
 variable "metadata" {
-  description = "Metadata of the VM, without scripts. It changes on the running VM."
+  description = "Metadata of the VM. It changes on the running VM, so startup scripts are refused here."
   type        = map(string)
   default     = {}
 

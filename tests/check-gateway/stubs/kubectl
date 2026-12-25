@@ -10,6 +10,7 @@ case "$*" in
     case ${POD:-works} in
       works) run_script ;;
       stays) run_script; exec /bin/sleep 60 ;; # as a pod with a sidecar
+      waits) while [[ ! -e $STATE/go ]]; do /bin/sleep 0.05; done; run_script ;; # until the test creates this file
       hangs) exec /bin/sleep 60 ;;
       breaks) echo "stub: cannot pull the image" >&2 ;; # exit code 0, as kubectl sometimes does
     esac

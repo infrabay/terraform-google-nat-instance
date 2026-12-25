@@ -1,67 +1,78 @@
 #!/usr/bin/env bash
-# The project has one VM. A file $STATE/route.NAME is a route, with "NETWORK RANGE" in it. The option values are read by
-# their position. ROUTE_LATE=N: "routes create" fails, and the route appears after the Nth "routes delete".
+# The project has the VMs nat-a and nat-b. A file $STATE/route.NAME is a route, with "NETWORK RANGE DESCRIPTION" in it.
+# The option values are read by their position.
+# ROUTE_LATE=N: "routes create" fails, and the route appears after N looks at its name. 0: it is there at once.
+# CREATE_WAITS="N FILE": "routes create" waits until $STATE/FILE has N lines.
+# LIST_FAILS=PATTERN: "routes list" fails for these filters.
+# DELETE_FAILS=yes: the route stays. DELETE_FAILS=late: the route is removed, but there is an error.
+# DELETE_FAILS=asks: it asks for a password on the terminal, and without an answer the route stays.
 # Ctrl-C ends the real gcloud even if the signal is ignored when it starts. A shell cannot do that, so perl does it.
 [[ -n ${CTRL_C_ENDS:-} ]] || CTRL_C_ENDS=yes exec perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "$BASH" "$0" "$@"
 printf '%s\n' "$(printf '%q ' gcloud "$@")" >>"$STATE/calls" # one write, for two runs at the same time
 network=https://www.googleapis.com/compute/v1/projects/example-project/global/networks/main
 
-create_route() { # NAME NETWORK RANGE
+create_route() { # NAME NETWORK RANGE DESCRIPTION
+  local file=$STATE/route.$1
+  echo yes >>"$STATE/creating"
   [[ -z ${CREATE_FAILS:-} ]] || return 1
-  [[ -z ${ROUTE_LATE:-} ]] || { echo "$2 $3" >"$STATE/late.$1"; return 1; }
-  [[ -z ${TWO_RUNS:-} ]] || wait_for_two "routes create" "$STATE/calls" # both runs have seen no route
+  [[ -z ${CREATE_WAITS:-} ]] || wait_for_lines "${CREATE_WAITS% *}" "$STATE/${CREATE_WAITS#* }"
+  [[ -z ${ROUTE_LATE:-} ]] || { echo "${@:2}" >"$STATE/late.$1"; return 1; }
   if [[ ${SLOW:-} == create ]]; then
     # The route appears after 3 seconds, also if gcloud is killed before.
-    (trap '' INT; /bin/sleep 3; echo "$2 $3" >"$STATE/route.$1") &
-    echo yes >"$STATE/creating"
+    (trap '' INT; /bin/sleep 3; echo "${@:2}" >"$file") &
     wait
   else
-    (set -o noclobber; echo "$2 $3" >"$STATE/route.$1") || return 1 # the name is already used
+    (set -o noclobber; echo "${@:2}" >"$file") 2>/dev/null || { echo "stub: $1 already exists" >&2; return 1; }
   fi
-  echo "$1" >>"$STATE/created"
-  [[ -z ${TWO_RUNS:-} ]] || wait_for_two "" "$STATE/created"
+  (cd "$STATE" && echo route.*) >>"$STATE/routes_after_create"
 }
 
-wait_for_two() { # TEXT FILE
-  for _ in {1..100}; do
-    [[ $(grep -c -- "$1" "$2") != 2 ]] || return 0
+wait_for_lines() { # NUMBER FILE
+  for _ in {1..200}; do
+    [[ ! -e $2 || $(wc -l <"$2") -lt $1 ]] || return 0
     /bin/sleep 0.05
   done
 }
 
 delete_route() {
+  [[ ${DELETE_FAILS:-} != yes ]] || return 1
+  [[ ${DELETE_FAILS:-} != asks ]] || read -rsp "Password: " _ </dev/tty || return 1
   [[ ${SLOW:-} != delete ]] || { echo yes >"$STATE/deleting"; /bin/sleep 1; }
-  rm "$STATE/route.$1" && echo "Deleted [$1]." >&2
+  rm "$STATE/route.$1" || return 1
+  echo "Deleted [$1]." >&2
+  [[ ${DELETE_FAILS:-} != late ]]
 }
 
 list_routes() { # FILTER
-  local file name route_network range term
+  local file name route_network range description term
+  # shellcheck disable=SC2053 # a pattern
+  [[ -z ${LIST_FAILS:-} || $1 != $LIST_FAILS ]] || return 1
+  [[ ${SLOW:-}$1 != look*name~* ]] || { echo yes >"$STATE/looking"; /bin/sleep 1; }
   for file in "$STATE"/route.*; do
     [[ -e $file ]] || continue
     name=${file##*/route.}
-    read -r route_network range <"$file"
+    read -r route_network range description <"$file"
     for term in ${1// AND / }; do
       case $term in
-        name=*) [[ $name == "${term#*=}" ]] ;;
-        name!=*) [[ $name != "${term#*=}" ]] ;;
+        name~*) [[ $name =~ ${term#*~} ]] ;;
         destRange=*) [[ $range == "${term#*=}" ]] ;;
         network~*) [[ $route_network =~ ${term#*~} ]] ;;
         *) echo "stub: unexpected filter $term" >&2; exit 64 ;;
       esac || continue 2
     done
-    echo "$name"
+    printf '%s\t%s\n' "$name" "$description"
   done
 }
 
 case "$*" in
   "compute instances describe "*) echo "${VM_STATUS:-RUNNING}|10.0.0.2|${VM_ADDRESS-203.0.113.2}|$network" ;;
   "compute routes list "*) list_routes "${6#--filter=}" ;;
-  "compute routes create "*) create_route "$4" "$8" "${10}" ;;
-  "compute routes delete "*) [[ -z ${DELETE_FAILS:-} ]] && delete_route "$4" ;;
+  "compute routes create "*) create_route "$4" "$8" "${10}" "${16}" ;;
+  "compute routes delete "*) delete_route "$4" ;;
   *) echo "stub: unexpected command" >&2; exit 64 ;;
 esac
 status=$?
-if [[ $(grep -c "routes delete" "$STATE/calls") == "${ROUTE_LATE:-}" ]]; then
+if [[ $(grep -c -- "--filter=name" "$STATE/calls") == "${ROUTE_LATE:-}" ]]; then
   for file in "$STATE"/late.*; do
     [[ ! -e $file ]] || mv "$file" "$STATE/route.${file##*/late.}"
   done

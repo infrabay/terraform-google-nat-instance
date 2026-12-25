@@ -8,6 +8,7 @@ case "${SITE:-works} $*" in
   "wrong-ip "*/trace) trace 203.0.113.9 200 ;;
   "gateway "*/trace) trace 203.0.113.2 200 10.0.0.2 ;;
   "no-connection "*/trace) trace "" 000; echo "curl: (28) SSL connection timeout" >&2; exit 28 ;;
+  "no-body "*/trace) trace "" 200; echo "curl: (28) Operation timed out" >&2; exit 28 ;;
   "limit "*/trace) trace "" 429 ;;
   *"--resolve speed.cloudflare.com:443:203.0.113.80 "*/trace) trace 203.0.113.2 200 ;;
   "short "*__down*) download 200 1048576; exit 28 ;;

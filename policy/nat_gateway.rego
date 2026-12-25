@@ -1,6 +1,6 @@
 # Rules for the plan of a pair of NAT gateways (terraform show -json plan.bin).
 # The one idea: while one gateway changes, every destination stays on another gateway that does not change.
-# A gateway is a call of this module: the VM google_compute_instance.gateway with its routes and firewall rules.
+# A gateway is a call of this module: a VM "gateway" and an address "internal", with their routes and firewall rules.
 # Nothing else counts. For example, a VPN server also forwards packets, but it can be a client of the gateways.
 #
 # How to read Rego: all lines of a block must be true. If blocks have the same name, one of them is enough.
@@ -18,7 +18,13 @@ harmless := {
 
 changes(type) := [rc | some rc in input.resource_changes; rc.type == type; rc.module_address; not rc.deposed]
 
-vms := [rc | some rc in changes("google_compute_instance"); rc.name == "gateway"]
+vms := [rc |
+	some rc in changes("google_compute_instance")
+	rc.name == "gateway"
+	some a in changes("google_compute_address")
+	a.name == "internal"
+	a.module_address == rc.module_address
+]
 
 routes := [rc | some rc in changes("google_compute_route"); some vm in vms; vm.module_address == rc.module_address]
 
@@ -89,6 +95,13 @@ locked_out[rule.module_address] contains tag if {
 	tag in r.change.after.tags # new client_tags change the rule and the routes together
 }
 
+# Until the apply the rule may be closed, for example because somebody has disabled it by hand
+firewall_changes(gateway) if {
+	some rule in changes("google_compute_firewall")
+	rule.module_address == gateway
+	rule.change.actions != ["no-op"]
+}
+
 removed contains key if {
 	some r in routes
 	"delete" in r.change.actions
@@ -100,7 +113,7 @@ kept contains key if {
 	some r in routes
 	r.change.actions == ["no-op"]
 	running(r.module_address)
-	not locked_out[r.module_address]
+	not firewall_changes(r.module_address)
 	some key in traffic(r.change.before)
 }
 
@@ -129,7 +142,7 @@ deny contains msg if {
 
 deny contains msg if {
 	some key in (removed - kept)
-	msg := sprintf("No running gateway keeps the traffic to %s. Change one gateway per pull request, and start a stopped one first.", [key])
+	msg := sprintf("No running gateway keeps the traffic to %s. Change one gateway per pull request. If the other one is stopped or its firewall rule is not as in the code, repair it first.", [key])
 }
 
 deny contains msg if {
@@ -170,13 +183,23 @@ deny contains msg if {
 	msg := sprintf("%s: the firewall would no longer let in %s, but the routes still send these clients to the gateway. Merge a change with only route_enabled = false first.", [gateway, concat(", ", clients)])
 }
 
+# If a value is not known before the apply, these lines are not true, and it counts as the same place.
+elsewhere(vm, route) if route.change.after.project != vm.change.after.project
+
+elsewhere(vm, route) if short(route.change.after.network) != short(vm.change.after.network_interface[0].network)
+
 # The module compares only its own tags. Here are the tags of all gateways, also of those that do not change.
 deny contains msg if {
 	some vm in vms
 	some r in routes
-	r.change.after.project == vm.change.after.project
-	short(r.change.after.network) == short(vm.change.after.network_interface[0].network)
+	not elsewhere(vm, r)
 	some tag in vm.change.after.tags
 	tag in r.change.after.tags
 	msg := sprintf("%s: its VM has the client tag %s of %s, so a gateway would send its own traffic to a gateway, maybe in a loop. Use another tag.", [vm.module_address, tag, r.module_address])
+}
+
+deny contains msg if {
+	some rc in array.concat(vms, routes)
+	walk(rc.change.after_unknown.tags, [_, true])
+	msg := sprintf("%s: its network tags are not known before the apply, so nobody can check them. Write them as text, or apply the change that they come from first.", [rc.address])
 }

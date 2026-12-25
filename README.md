@@ -41,13 +41,17 @@ module "nat_a" {
 }
 ```
 
-If VMs already use the tag, first create the gateway with `route_enabled = false` and check it:
+If VMs already use the tag, or if you use the [policy](policy), first create the gateway with `route_enabled = false` and check it:
 [The first two gateways](docs/replace-a-gateway.md#the-first-two-gateways).
 
 For the second gateway add a second module block. Both have the same `route_priority`: both are active and share the traffic. The second
-one has a higher number: it is the reserve. Do not use `for_each` or shared values for settings that replace or stop a VM: one change
-would then hit both gateways. Give both gateways the same `client_tags` and `client_source_ranges`, and never give a gateway a tag of its clients
-(`instance_tags`).
+one has a higher number: it is the reserve. Both numbers must be lower than 1000, because the default route of the network to the internet has 1000 and
+would win. Do not use `for_each` or shared values for settings that replace or stop a VM: one change
+would then hit both gateways.
+
+Give both gateways the same `client_tags`, `client_source_ranges` and `dest_ranges`. If only one gateway has a small range such as `198.51.100.0/24`, the other
+one does not take over: Google Cloud uses the most specific route also when its VM is stopped, and drops the traffic. Never give a gateway a tag of its
+clients (`instance_tags`).
 
 Examples: [two gateways](examples/two-gateways), [one gateway](examples/single-gateway).
 
@@ -64,22 +68,24 @@ The image must be a standard Ubuntu server image; the minimal image has no
 | `image`, `zone`, `disk_type`, `extra_startup_script`, `vm_revision`, a new startup script in a module version | new VM with the same addresses |
 | `machine_type`, `service_account_email` | the same VM is stopped and started |
 | `external_ip` | changed on the running VM, all open connections break |
-| fewer `client_source_ranges` | these clients have no access through this gateway |
+| fewer `client_source_ranges` | the firewall no longer lets these clients in |
 | `route_priority`, `client_tags`, `dest_ranges` | routes are deleted and created again, clients have no route to this gateway for some seconds |
 | `labels`, `metadata`, `instance_tags`, more `client_source_ranges` | changed on the running VM |
 | `create_external_ip` | the external address is released, see [Take the external address out of the module](docs/replace-a-gateway.md#take-the-external-address-out-of-the-module) |
 | `name`, `network`, `subnetwork`, `internal_ip`, another region | **do not change them**, create a new gateway |
 
 The first four rows need three pull requests: take the traffic away (`route_enabled = false`), change the gateway and check it, give the traffic
-back. The steps are in [Replace a gateway](docs/replace-a-gateway.md). For the next two rows change one gateway at a time.
+back. The steps are in [Replace a gateway](docs/replace-a-gateway.md). A source range that no client uses any more needs only one, but the policy
+asks for an exception. For the next two rows change one gateway at a time.
 
 The documents, the policy and the check script are in the repository of the module. Terraform also downloads them to `.terraform/modules/<name>/`.
 
 ## What it does not do
 
 - **No automatic failover for a VM that does not work.** Google Cloud ignores a route only when its VM is stopped or deleted. If the VM runs but does
-  not forward, clients lose the traffic of this gateway until you stop the VM. If the host fails, Google restarts the same VM: it waits up to 90 seconds,
-  and the traffic of this gateway is lost until the VM has started again. Monitor real traffic through each gateway, not only the state of the VM.
+  not forward, clients lose the traffic of this gateway until you stop the VM. If the host fails, Google restarts the same VM, up to 90 seconds after
+  it has noticed the failure. Expect that the traffic of this gateway is lost until the VM has started again.
+  Monitor real traffic through each gateway, not only the state of the VM.
 - **No repair.** A deleted VM comes back with the next apply, a stopped VM only when you start it. Every plan warns about a stopped VM.
 - **Open connections break when a client changes the gateway**, because each gateway has its own external address. New connections work.
 - **The lock protects the VM, not the routes and not the external address.** For example, new `client_tags` in both blocks take the routes of both
@@ -90,13 +96,13 @@ The documents, the policy and the check script are in the repository of the modu
 
 ## Things to know
 
-- **GKE.** Use the network tag of the nodes as `client_tags`. If the cluster does not translate Pod addresses to node addresses (`disableDefaultSnat`),
+- **GKE.** Use the network tag of the nodes as `client_tags`. If Pods keep their own address for the internet, for example with `disableDefaultSnat`,
   add the Pod range to `client_source_ranges`.
 - **Google APIs** go through the gateway too, because the route covers all addresses. To keep that traffic away from the VM, use
   [Private Google Access](https://cloud.google.com/vpc/docs/configure-private-google-access) with its own routes.
 - **Allow lists.** If other companies allow your external address, reserve it outside of the module and set `external_ip` and
-  `create_external_ip = false`. The module can then never release it. It must be in the region of the gateway and in the network tier of the project
-  (Premium by default). How to take an address out of the module later:
+  `create_external_ip = false`. The module can then never release it. It must be in the project and in the region of the gateway, and in the network tier of
+  the project (Premium by default). How to take an address out of the module later:
   [Replace a gateway](docs/replace-a-gateway.md#take-the-external-address-out-of-the-module).
 - **Your own software** (metrics, logs, a proxy) goes into `extra_startup_script`. It runs after NAT is ready. An error in it does not stop
   NAT, but it runs as root and can break the machine.

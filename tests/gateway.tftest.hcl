@@ -115,6 +115,22 @@ run "no_external_address" {
   expect_failures = [var.external_ip]
 }
 
+run "empty_external_address" {
+  command = plan
+  variables {
+    external_ip = ""
+  }
+  expect_failures = [var.external_ip]
+}
+
+run "default_route_of_the_network_would_win" {
+  command = plan
+  variables {
+    route_priority = 1000
+  }
+  expect_failures = [var.route_priority]
+}
+
 run "startup_script_belongs_to_the_module" {
   command = plan
   variables {

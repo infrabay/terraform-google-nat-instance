@@ -469,6 +469,18 @@ def gateway_with_the_client_tag_of_the_other_gateway(t):
     )
 
 
+@case("live")
+def client_tag_that_is_not_known_before_the_apply(t):
+    t.add_file("case.tf", """
+        resource "terraform_data" "tag" { input = "use-nat" }
+    """)
+    t.add_file("case_override.tf", 'module "nat_b" { instance_tags = [terraform_data.tag.output] }')
+    t.plan(
+        {"terraform_data.tag": "create", VM_B: "update"},
+        policy=["module.nat_b.google_compute_instance.gateway: its network tags are not known before the apply"],
+    )
+
+
 @case("drained")
 def last_source_range_is_removed(t):
     """The provider does not send an empty list, so the rule must be deleted. Otherwise the range stays open."""
@@ -490,7 +502,7 @@ def source_ranges_of_live_gateways(t):
     t.plan({RANGES_A: "delete", RANGES_B: "delete"}, policy=[LOCKED_OUT_A, LOCKED_OUT_B])
     t.plan({RANGES_B: "update"}, a=PODS_AND_AN_ADDRESS, b=PODS, policy=[LOCKED_OUT_B])
 
-    # Without its routes a gateway can lose a range. But then the other gateway must not lose one.
+    # Without its routes a gateway can lose a range. But then the firewall of the other gateway must not change.
     drain = {ROUTE_B: "delete", VM_B: "update", RANGES_B: "update"}
     t.plan(drain, a=PODS_AND_AN_ADDRESS, b=PODS | DRAINED)
     t.plan(drain | {RANGES_A: "update"}, a=PODS, b=PODS | DRAINED, policy=[LOCKED_OUT_A, NO_GATEWAY_LEFT])
@@ -503,6 +515,15 @@ def firewall_rule_of_live_gateways(t):
         t.add_file("module/case_override.tf", f'resource "google_compute_firewall" "clients" {{ {change} }}')
         t.plan({FIREWALL_A: "update", FIREWALL_B: "update"}, policy=[LOCKED_OUT_A, LOCKED_OUT_B])
     t.add_file("module/case_override.tf", "")
+
+    # Somebody has disabled or deleted a rule by hand. One plan would repair it and take the traffic from the other gateway.
+    drain_b = {ROUTE_B: "delete", VM_B: "update"}
+    t.cloud.get("firewalls/nat-a-clients")["disabled"] = True
+    t.plan(drain_b | {FIREWALL_A: "update"}, b=DRAINED, policy=[NO_GATEWAY_LEFT])
+    t.cloud.remove(t.cloud.find("firewalls/nat-a-clients"))
+    t.plan(drain_b | {FIREWALL_A: "create"}, b=DRAINED, policy=[NO_GATEWAY_LEFT])
+    t.apply({FIREWALL_A: "create"})
+    t.plan(drain_b, b=DRAINED)
 
     # A replaced rule is closed for a moment
     t.run("taint", "module.nat_b.google_compute_firewall.clients")
@@ -757,10 +778,10 @@ def caller_with_create_before_destroy_depends_on_the_module(t):
 
 @case("live")
 def vpn_server_in_another_module(t):
-    """It forwards packets and has a route, but it is no gateway. It may be a client of the gateways."""
+    """It has a VM "gateway" with a route, but it is no NAT gateway. It may be a client of the NAT gateways."""
     t.add_file("case.tf", 'module "vpn" { source = "./vpn" }')
     t.add_file("vpn/main.tf", """
-        resource "google_compute_instance" "vpn" {
+        resource "google_compute_instance" "gateway" {
           name           = "vpn"
           zone           = "europe-west1-b"
           machine_type   = "e2-small"
@@ -774,11 +795,27 @@ def vpn_server_in_another_module(t):
           network           = "main"
           dest_range        = "10.8.0.0/24"
           tags              = ["office"]
-          next_hop_instance = google_compute_instance.vpn.id
+          next_hop_instance = google_compute_instance.gateway.id
         }
     """)
     t.run("get")
-    t.plan({"vpn.instance.vpn": "create", "vpn.route.vpn": "create"})
+    t.plan({"vpn.instance.gateway": "create", "vpn.route.vpn": "create"})
+
+
+@case("empty")
+def network_that_is_not_known_before_the_apply(t):
+    """The first apply also creates the network. The check for a loop then takes it for the same network."""
+    t.add_file("case.tf", 'resource "terraform_data" "network" { input = "main" }')
+    t.add_file("case_override.tf", """
+        module "nat_a" { network = terraform_data.network.output }
+        module "nat_b" { network = terraform_data.network.output }
+    """)
+    t.plan(
+        dict.fromkeys(ALL_A + ALL_B + ["terraform_data.network"], "create"),
+        a={"client_tags": ["use-nat", "more"]},
+        b={"instance_tags": ["more"]},
+        policy=[UNCHECKED_VM_A, UNCHECKED_VM_B, "module.nat_b: its VM has the client tag more of module.nat_a"],
+    )
 
 
 @case("empty")
