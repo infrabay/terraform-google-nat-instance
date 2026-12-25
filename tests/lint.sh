@@ -8,11 +8,13 @@ tf=${TF:-terraform}
 tflint --recursive
 shellcheck scripts/*.sh tests/*.sh tests/check-gateway/*.sh tests/check-gateway/stubs/*
 
-# Render the startup script as the module does it. "console" prints it between <<EOT and EOT.
-rendered=$(mktemp)
-trap 'rm -f "$rendered"' EXIT
-echo 'templatefile("templates/startup.sh.tftpl", { vm_revision = "1", extra_startup_script = "echo extra" })' |
-  "$tf" console | sed '1{/^<<EOT$/d;};${/^EOT$/d;}' >"$rendered"
+# Render the startup script as the module does it. "console" prints it between <<EOT and EOT. It runs in an empty directory,
+# where it needs no provider and no init.
+empty=$(mktemp -d)
+rendered=$empty/startup.sh
+trap 'rm -rf "$empty"' EXIT
+echo "templatefile(\"$PWD/templates/startup.sh.tftpl\", { vm_revision = \"1\", extra_startup_script = \"echo extra\" })" |
+  "$tf" -chdir="$empty" console | sed '1{/^<<EOT$/d;};${/^EOT$/d;}' >"$rendered"
 shellcheck "$rendered"
 grep -q '^echo extra$' "$rendered"
 # The script inside the startup script

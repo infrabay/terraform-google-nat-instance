@@ -15,6 +15,7 @@ def case(start):
 VM_A, VM_B = "nat_a.instance.gateway", "nat_b.instance.gateway"
 ROUTE_A, ROUTE_B = 'nat_a.route.clients["0.0.0.0/0"]', 'nat_b.route.clients["0.0.0.0/0"]'
 FIREWALL_A, FIREWALL_B = "nat_a.firewall.clients", "nat_b.firewall.clients"
+RANGES_A, RANGES_B = "nat_a.firewall.client_ranges[0]", "nat_b.firewall.client_ranges[0]"  # only with client_source_ranges
 INTERNAL_A, INTERNAL_B = "nat_a.address.internal", "nat_b.address.internal"
 EXTERNAL_A, EXTERNAL_B = "nat_a.address.external[0]", "nat_b.address.external[0]"
 ALL_A = [VM_A, ROUTE_A, FIREWALL_A, INTERNAL_A, EXTERNAL_A]
@@ -31,6 +32,9 @@ SERVICE_ACCOUNT = {"service_account_email": "nat@example-project.iam.gserviceacc
 OTHER_SUBNETWORK = {"subnetwork": "other"}
 NEW_PLACE = {"subnetwork": "other", "internal_ip": "10.0.1.12"}
 ANY_INTERNAL_IP = {"internal_ip": None}
+OTHER_NETWORK = {"network": "other", "subnetwork": "in-other-network", "internal_ip": "10.0.2.11"}
+PODS = {"client_source_ranges": ["10.0.8.0/22"]}
+PODS_AND_AN_ADDRESS = {"client_source_ranges": ["10.0.8.0/22", "10.0.16.5"]}
 ADDRESS_OF_THE_CALLER = {"create_external_ip": False, "external_ip": "203.0.113.200"}
 
 NEW_VM = ["delete instances/nat-b", "insert instances/nat-b"]
@@ -45,12 +49,14 @@ NEW_VM_AND_INTERNAL_ADDRESS = [
 # Messages of policy/nat_gateway.rego
 CUTS_TRAFFIC_A = "module.nat_a: the plan deletes or stops a VM that has routes"
 CUTS_TRAFFIC_B = "module.nat_b: the plan deletes or stops a VM that has routes"
-UNCHECKED_VM_A = "module.nat_a: a new VM would get traffic before anybody has checked it"
-UNCHECKED_VM_B = "module.nat_b: a new VM would get traffic before anybody has checked it"
+UNCHECKED_VM_A = "module.nat_a: a new or changed VM would get traffic before anybody has checked it"
+UNCHECKED_VM_B = "module.nat_b: a new or changed VM would get traffic before anybody has checked it"
 STILL_LOCKED_B = "module.nat_b: the VM is still locked in the state"
 LOST_ADDRESS_A = "module.nat_a.google_compute_address.external[0]: the external address"
 LOST_ADDRESS_B = "module.nat_b.google_compute_address.external[0]: the external address"
-NO_GATEWAY_LEFT = "No running gateway keeps its route for 0.0.0.0/0"
+LOCKED_OUT_A = "module.nat_a: the firewall would no longer let in"
+LOCKED_OUT_B = "module.nat_b: the firewall would no longer let in"
+NO_GATEWAY_LEFT = "No running gateway keeps the traffic to 0.0.0.0/0"
 
 # Errors of the provider and of Google Cloud
 VM_IS_LOCKED = "Deletion Protection is enabled"
@@ -104,14 +110,10 @@ def first_create(t):
 @case("live")
 def destroy(t):
     everything = {resource: "delete" for resource in ALL_A + ALL_B}
-    firewalls = [
-        "module.nat_a.google_compute_firewall.clients: the firewall rule of a gateway with routes would be deleted",
-        "module.nat_b.google_compute_firewall.clients: the firewall rule of a gateway with routes would be deleted",
-    ]
     t.apply(
         everything,
         destroy=True,
-        policy=[CUTS_TRAFFIC_A, CUTS_TRAFFIC_B, NO_GATEWAY_LEFT, LOST_ADDRESS_A, LOST_ADDRESS_B, *firewalls],
+        policy=[CUTS_TRAFFIC_A, CUTS_TRAFFIC_B, NO_GATEWAY_LEFT, LOST_ADDRESS_A, LOST_ADDRESS_B],
         error=VM_IS_LOCKED,
     )
     t.expect_cloud(instances=BOTH_VMS, routes=[])
@@ -160,8 +162,12 @@ def inputs_reach_the_cloud(t):
     })
     t.expect_fields("firewalls/nat-b-clients", {
         "allowed": [{"IPProtocol": "all"}],
-        "sourceRanges": ["10.0.8.0/22"],
         "sourceTags": ["use-nat"],
+        "targetTags": ["nat-b"],
+    })
+    t.expect_fields("firewalls/nat-b-client-ranges", {
+        "allowed": [{"IPProtocol": "all"}],
+        "sourceRanges": ["10.0.8.0/22"],
         "targetTags": ["nat-b"],
     })
     t.expect_fields("routes/nat-b-198-51-100-0-24", {
@@ -175,7 +181,23 @@ def inputs_reach_the_cloud(t):
 @case("live")
 def routes_wait_for_the_vm_and_the_firewall(t):
     """Every other case only sees a missing dependency if the request before the route is slow."""
-    t.expect_dependencies("nat_b.route.clients", [VM_B, FIREWALL_B, INTERNAL_B, "nat_b.address.external"])
+    firewall = [FIREWALL_B, "nat_b.firewall.client_ranges"]
+    t.expect_dependencies("nat_b.route.clients", [VM_B, *firewall, INTERNAL_B, "nat_b.address.external"])
+
+
+@case("live")
+def network_as_a_name_or_a_link(t):
+    """The VM has the network next to the subnetwork. Google Cloud answers with a link: this is no change."""
+    link = "projects/example-project/global/networks/main"
+    for network in ("main", link, f"https://www.googleapis.com/compute/v1/{link}"):
+        t.plan({}, both={"network": network})
+
+
+@case("empty")
+def subnetwork_of_another_network(t):
+    """Routes in the network "other" would not reach this VM."""
+    t.apply(None, b={"network": "other"}, error="The subnetwork main is not in the network other")
+    t.expect_cloud(instances=["nat-a"], routes=["nat-a-0-0-0-0-0"])
 
 
 # Changes of the VM
@@ -287,6 +309,24 @@ def replace_and_routes_on_in_one_change(t):
 
 
 @case("drained")
+def restart_and_routes_on_in_one_change(t):
+    """With the lock the provider refuses to stop the VM. An unlocked gateway gets traffic at once."""
+    change = {VM_B: "update", ROUTE_B: "create"}
+    t.plan(change, b=BIGGER, policy=[UNCHECKED_VM_B])
+    t.apply(
+        change,
+        b=BIGGER | {"deletion_protection": False},
+        policy=[UNCHECKED_VM_B],
+        requests=[
+            "stop instances/nat-b",
+            "setMachineType instances/nat-b",
+            "start instances/nat-b",
+            "insert routes/nat-b-0-0-0-0-0",
+        ],
+    )
+
+
+@case("drained")
 def swap_in_one_change(t):
     """Terraform does not know that one gateway must be ready before the other one is drained."""
     t.plan({ROUTE_A: "delete", VM_A: "update", ROUTE_B: "create", VM_B: "update"}, a=DRAINED, policy=[NO_GATEWAY_LEFT])
@@ -314,6 +354,7 @@ def vm_deleted_by_hand(t):
     t.cloud.delete_vm("nat-b")
     t.plan({VM_B: "create"}, policy=[UNCHECKED_VM_B])
     t.plan({VM_B: "create"}, b=NEW_IMAGE, policy=[UNCHECKED_VM_B])
+    t.plan({VM_B: "create", ROUTE_B: "replace"}, b={"route_priority": 900}, policy=[UNCHECKED_VM_B])
     t.apply(
         {ROUTE_B: "delete", VM_B: "create"},
         b=DRAINED,
@@ -394,6 +435,78 @@ def changes_of_the_routes(t):
     )
     t.plan({ROUTE_B: "replace", FIREWALL_B: "update"}, b=tags)
     t.plan({ROUTE_B: "replace"}, b={"route_priority": 900})
+
+
+@case("live")
+def client_tags_of_one_gateway_after_the_other(t):
+    tags = {"client_tags": ["use-nat", "more"]}
+    t.apply({ROUTE_B: "replace", FIREWALL_B: "update"}, b=tags)
+    t.plan({ROUTE_A: "delete", VM_A: "update"}, a=DRAINED, b=tags)  # nat_b serves all clients of nat_a, and more
+    t.apply({ROUTE_A: "replace", FIREWALL_A: "update"}, both=tags)
+
+    # And back. The second gateway is the last one for clients with the tag "more".
+    t.apply({ROUTE_B: "replace", FIREWALL_B: "update"}, a=tags)
+    t.plan({ROUTE_A: "replace", FIREWALL_A: "update"}, policy=[f"{NO_GATEWAY_LEFT} for clients with the tag more "])
+
+
+@case("live")
+def gateway_with_the_client_tag_of_the_other_gateway(t):
+    """The module compares only the tags of one gateway. Two gateways could send their traffic to each other in a loop."""
+    is_client_of_a = ["module.nat_b: its VM has the client tag nat-b of module.nat_a"]
+    t.plan({ROUTE_A: "replace", FIREWALL_A: "update"}, a={"client_tags": ["use-nat", "nat-b"]}, policy=is_client_of_a)
+
+    # The same with routes that do not change
+    a, b = {"client_tags": ["tag-a"]}, {"client_tags": ["tag-b"]}
+    t.apply(None, a=a, b=b)
+    t.plan(
+        {VM_A: "update", VM_B: "update"},
+        a=a | {"instance_tags": ["tag-b"]},
+        b=b | {"instance_tags": ["tag-a"]},
+        policy=[
+            "module.nat_a: its VM has the client tag tag-b of module.nat_b",
+            "module.nat_b: its VM has the client tag tag-a of module.nat_a",
+        ],
+    )
+
+
+@case("drained")
+def last_source_range_is_removed(t):
+    """The provider does not send an empty list, so the rule must be deleted. Otherwise the range stays open."""
+    t.apply({RANGES_B: "create"}, b=DRAINED | PODS, requests=["insert firewalls/nat-b-client-ranges"])
+    t.plan({RANGES_B: "delete", VM_B: "update", ROUTE_B: "create"})  # no client used nat_b, so nobody loses anything
+    t.apply({RANGES_B: "delete"}, b=DRAINED, requests=["delete firewalls/nat-b-client-ranges"])
+    t.plan({}, b=DRAINED)
+
+
+@case("live")
+def source_ranges_of_live_gateways(t):
+    """The routes stay, but the firewall does not let the clients in any more."""
+    t.apply({RANGES_A: "create", RANGES_B: "create"}, both=PODS)
+    t.apply({RANGES_A: "update", RANGES_B: "update"}, both=PODS_AND_AN_ADDRESS)
+    t.plan({}, both=PODS_AND_AN_ADDRESS)
+    t.plan({RANGES_A: "update", RANGES_B: "update"}, both={"client_source_ranges": ["10.0.0.0/16"]})  # all of them and more
+
+    t.plan({RANGES_A: "update", RANGES_B: "update"}, both=PODS, policy=[LOCKED_OUT_A, LOCKED_OUT_B])
+    t.plan({RANGES_A: "delete", RANGES_B: "delete"}, policy=[LOCKED_OUT_A, LOCKED_OUT_B])
+    t.plan({RANGES_B: "update"}, a=PODS_AND_AN_ADDRESS, b=PODS, policy=[LOCKED_OUT_B])
+
+    # Without its routes a gateway can lose a range. But then the other gateway must not lose one.
+    drain = {ROUTE_B: "delete", VM_B: "update", RANGES_B: "update"}
+    t.plan(drain, a=PODS_AND_AN_ADDRESS, b=PODS | DRAINED)
+    t.plan(drain | {RANGES_A: "update"}, a=PODS, b=PODS | DRAINED, policy=[LOCKED_OUT_A, NO_GATEWAY_LEFT])
+
+
+@case("live")
+def firewall_rule_of_live_gateways(t):
+    """No input does this, but a new version of the module could."""
+    for change in ("disabled = true", 'source_tags = ["others"]'):
+        t.add_file("module/case_override.tf", f'resource "google_compute_firewall" "clients" {{ {change} }}')
+        t.plan({FIREWALL_A: "update", FIREWALL_B: "update"}, policy=[LOCKED_OUT_A, LOCKED_OUT_B])
+    t.add_file("module/case_override.tf", "")
+
+    # A replaced rule is closed for a moment
+    t.run("taint", "module.nat_b.google_compute_firewall.clients")
+    t.plan({FIREWALL_B: "replace"}, policy=[LOCKED_OUT_B])
 
 
 @case("live")
@@ -642,15 +755,52 @@ def caller_with_create_before_destroy_depends_on_the_module(t):
     t.expect_cloud(instances=BOTH_VMS)
 
 
+@case("live")
+def vpn_server_in_another_module(t):
+    """It forwards packets and has a route, but it is no gateway. It may be a client of the gateways."""
+    t.add_file("case.tf", 'module "vpn" { source = "./vpn" }')
+    t.add_file("vpn/main.tf", """
+        resource "google_compute_instance" "vpn" {
+          name           = "vpn"
+          zone           = "europe-west1-b"
+          machine_type   = "e2-small"
+          can_ip_forward = true
+          tags           = ["use-nat"]
+          boot_disk { auto_delete = true }
+          network_interface { network = "main" }
+        }
+        resource "google_compute_route" "vpn" {
+          name              = "vpn"
+          network           = "main"
+          dest_range        = "10.8.0.0/24"
+          tags              = ["office"]
+          next_hop_instance = google_compute_instance.vpn.id
+        }
+    """)
+    t.run("get")
+    t.plan({"vpn.instance.vpn": "create", "vpn.route.vpn": "create"})
+
+
 @case("empty")
 def partner_in_another_project(t):
-    t.apply(None, a={"project_id": "other-project"})
-    t.plan({ROUTE_B: "delete", VM_B: "update"}, a={"project_id": "other-project"}, b=DRAINED, policy=[NO_GATEWAY_LEFT])
+    partner_is_no_partner(t, {"project_id": "other-project"})
+
+
+@case("empty")
+def partner_in_another_network(t):
+    partner_is_no_partner(t, OTHER_NETWORK)
+
+
+def partner_is_no_partner(t, place):
+    """The same tag means other clients there. So nat_a does not help nat_b, and nat_b may have a client tag of nat_a."""
+    a, tag = place | {"client_tags": ["use-nat", "more"]}, {"instance_tags": ["more"]}
+    t.apply(None, a=a, b=tag)
+    t.plan({ROUTE_B: "delete", VM_B: "update"}, a=a, b=tag | DRAINED, policy=[NO_GATEWAY_LEFT])
 
 
 @case("live")
 def partner_with_other_traffic(t):
-    """nat_a cannot take over from nat_b if its routes are for other clients, destinations or networks."""
-    for a in ({"client_tags": ["others"]}, {"dest_ranges": ["198.51.100.0/24"]}, {"network": "other"}):
+    """nat_a cannot take over from nat_b if its routes are for other clients or destinations."""
+    for a in ({"client_tags": ["others"]}, {"dest_ranges": ["198.51.100.0/24"]}):
         t.apply(None, a=a)
         t.plan({ROUTE_B: "delete", VM_B: "update"}, a=a, b=DRAINED, policy=[NO_GATEWAY_LEFT])

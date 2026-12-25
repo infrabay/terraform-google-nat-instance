@@ -14,7 +14,11 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 API = "https://www.googleapis.com/compute/v1/"
-SUBNETWORKS = {"main": "10.0.0.0/24", "other": "10.0.1.0/24"}
+SUBNETWORKS = {  # name: (network, range)
+    "main": ("main", "10.0.0.0/24"),
+    "other": ("main", "10.0.1.0/24"),
+    "in-other-network": ("other", "10.0.2.0/24"),
+}
 EXTERNAL_RANGE = "203.0.113.0/24"
 NEWEST_IMAGES = {"family/ubuntu-2604-lts-arm64": "ubuntu-2604-resolute-arm64-v20260201"}
 COLLECTIONS = ("addresses", "firewalls", "instances", "routes")  # what the module creates
@@ -30,6 +34,12 @@ class Refused(Exception):
         self.code, self.reason, self.message = code, reason, message
 
 
+class Server(ThreadingHTTPServer):
+    # Terraform opens up to 10 connections at once. Python before 3.15 lets only 5 wait: macOS then breaks the other ones
+    # ("broken pipe"), and Linux makes them slow.
+    request_queue_size = 128
+
+
 class FakeGCE:
     def __init__(self, resources):
         self.resources = copy.deepcopy(resources)
@@ -43,8 +53,7 @@ class FakeGCE:
     # For the cases
 
     def start(self):
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), type("CloudHandler", (Handler,), {"cloud": self}))
-        self.server.daemon_threads = True
+        self.server = Server(("127.0.0.1", 0), type("CloudHandler", (Handler,), {"cloud": self}))
         threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
         return f"http://127.0.0.1:{self.server.server_port}/compute/v1/"
 
@@ -177,7 +186,7 @@ class FakeGCE:
         body |= {"status": "RUNNING", "zone": API + scope, "labelFingerprint": "1"}
         body["tags"]["fingerprint"] = body["metadata"]["fingerprint"] = "1"
         card = body["networkInterfaces"][0]
-        card |= {"name": "nic0", "fingerprint": "1", "network": network_of(scope)}
+        card |= {"name": "nic0", "fingerprint": "1", "network": card.get("network") or network_of(card["subnetwork"])}
         card["accessConfigs"] = [ACCESS_CONFIG | config for config in card["accessConfigs"]]
         self.check_addresses(scope, body)
 
@@ -212,6 +221,8 @@ class FakeGCE:
         card = vm["networkInterfaces"][0]
         if card.get("networkIP") not in hosts_of(range_of(card["subnetwork"])):
             raise Refused(400, "invalid", f"The address {card.get('networkIP')} is outside of the subnetwork")
+        if last(card["network"]) != last(network_of(card["subnetwork"])):
+            raise Refused(400, "invalid", f"The subnetwork {last(card['subnetwork'])} is not in the network {last(card['network'])}")
         region = scope.replace("/zones/", "/regions/").rsplit("-", 1)[0]
         reserved = {body["address"] for path, body in self.resources.items() if path.startswith(f"{region}/addresses/")}
         for config in card["accessConfigs"]:
@@ -270,16 +281,16 @@ def addresses_of(vm):
 def range_of(subnetwork):
     if last(subnetwork) not in SUBNETWORKS:
         raise not_found(subnetwork)
-    return SUBNETWORKS[last(subnetwork)]
+    return SUBNETWORKS[last(subnetwork)][1]
 
 
 def hosts_of(cidr):
     return [str(host) for host in ipaddress.ip_network(cidr).hosts()][1:]  # the first one is the router
 
 
-def network_of(path):
-    project = "/".join(path.split("/")[:2])
-    return f"{API}{project}/global/networks/main"
+def network_of(subnetwork):
+    project = "/".join(subnetwork.replace(API, "").split("/")[:2])
+    return f"{API}{project}/global/networks/{SUBNETWORKS[last(subnetwork)][0]}"
 
 
 def last(path):

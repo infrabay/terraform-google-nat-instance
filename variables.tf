@@ -1,5 +1,5 @@
 variable "name" {
-  description = "Name of the gateway. Also the prefix of its addresses, routes and firewall rule, and its network tag."
+  description = "Name of the gateway. Also the prefix of its addresses, routes and firewall rules, and its network tag."
   type        = string
 
   validation {
@@ -79,7 +79,7 @@ variable "client_tags" {
 }
 
 variable "client_source_ranges" {
-  description = "More source ranges for the firewall rule, for example GKE Pod ranges."
+  description = "More source ranges that the firewall lets in, for example GKE Pod ranges."
   type        = list(string)
   default     = []
 }
@@ -99,6 +99,11 @@ variable "dest_ranges" {
   description = "Destinations that go through this gateway."
   type        = list(string)
   default     = ["0.0.0.0/0"]
+
+  validation {
+    condition     = length(var.dest_ranges) > 0 && alltrue([for r in var.dest_ranges : try(cidrsubnet(r, 0, 0) == r && !strcontains(r, ":"), false)])
+    error_message = "Set at least one IPv4 range, with the first address of the range: 10.0.0.0/8 and not 10.1.2.3/8."
+  }
 }
 
 variable "route_priority" {
@@ -142,13 +147,13 @@ variable "extra_startup_script" {
 }
 
 variable "metadata" {
-  description = "Metadata of the VM, without startup-script."
+  description = "Metadata of the VM, without scripts. It changes on the running VM."
   type        = map(string)
   default     = {}
 
   validation {
-    condition     = length(setintersection(keys(var.metadata), ["startup-script", "startup-script-url"])) == 0
-    error_message = "Use extra_startup_script instead."
+    condition     = length(setintersection(keys(var.metadata), ["startup-script", "startup-script-url", "user-data", "user-data-encoding"])) == 0
+    error_message = "Use extra_startup_script instead: it replaces the VM, so that you can check the change before clients use it."
   }
 }
 

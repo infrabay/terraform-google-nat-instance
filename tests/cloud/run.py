@@ -101,8 +101,11 @@ class Case:
         self.compare(f"dependencies of {resource}", sorted(expected), sorted(map(short, dependencies[resource])))
 
     def add_file(self, name, text):
-        """More configuration for the root module. The blocks of a file *_override.tf are merged into root/main.tf."""
-        (self.directory / name).write_text(text)
+        """More configuration for the root module. The blocks of a file *_override.tf are merged into root/main.tf,
+        and the blocks of module/*_override.tf into the module. A new module block needs run("get")."""
+        file = self.directory / name
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(text)
 
     def run(self, *command, error=None):
         options = {"cwd": self.directory, "env": environment(), "timeout": TIMEOUT}

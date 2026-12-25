@@ -1,4 +1,4 @@
-# One module call is one NAT gateway: two addresses, one VM, one firewall rule and its routes.
+# One module call is one NAT gateway: two addresses, one VM, its firewall rules and its routes.
 # There is no hidden state: every setting comes from the inputs, and the plan shows every change.
 
 locals {
@@ -52,7 +52,9 @@ resource "google_compute_instance" "gateway" {
     }
   }
 
+  # Both, so that Google Cloud refuses a subnetwork of another network. The routes would not reach the VM.
   network_interface {
+    network    = var.network
     subnetwork = var.subnetwork
     network_ip = google_compute_address.internal.address
 
@@ -61,7 +63,7 @@ resource "google_compute_instance" "gateway" {
     }
   }
 
-  # When the host fails, Google keeps the route to the VM until it notices the failure: up to 330 s by default, 90 s is the minimum.
+  # How long Google waits before it restarts the VM of a failed host. 90 s is the minimum, the default is 330 s.
   scheduling {
     host_error_timeout_seconds = 90
   }
@@ -76,10 +78,24 @@ resource "google_compute_instance" "gateway" {
 }
 
 resource "google_compute_firewall" "clients" {
+  project     = var.project_id
+  name        = "${var.name}-clients"
+  network     = var.network
+  source_tags = var.client_tags
+  target_tags = [var.name]
+
+  allow {
+    protocol = "all"
+  }
+}
+
+# A rule of its own: the provider does not send an empty source_ranges, so a removed range would stay open.
+resource "google_compute_firewall" "client_ranges" {
+  count = length(var.client_source_ranges) > 0 ? 1 : 0
+
   project       = var.project_id
-  name          = "${var.name}-clients"
+  name          = "${var.name}-client-ranges"
   network       = var.network
-  source_tags   = var.client_tags
   source_ranges = var.client_source_ranges
   target_tags   = [var.name]
 
@@ -100,8 +116,8 @@ resource "google_compute_route" "clients" {
 
   next_hop_ip = google_compute_address.internal.address
 
-  # Routes are removed before the VM is changed or deleted, and added after it exists.
-  depends_on = [google_compute_instance.gateway, google_compute_firewall.clients]
+  # Terraform deletes routes before it deletes or stops the VM, and creates them after it.
+  depends_on = [google_compute_instance.gateway, google_compute_firewall.clients, google_compute_firewall.client_ranges]
 }
 
 # A warning in every plan. The module does not start a VM that somebody has stopped.

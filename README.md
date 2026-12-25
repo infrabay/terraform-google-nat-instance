@@ -3,7 +3,7 @@
 A Terraform and OpenTofu module for a self-managed NAT gateway in Google Cloud: private VMs and GKE nodes reach the internet
 through a VM of your own.
 
-- **One module call is one gateway**: a VM with a static internal and a static external address, a firewall rule and the routes.
+- **One module call is one gateway**: a VM with a static internal and a static external address, its firewall rules and its routes.
 - **Two gateways** in one zone or in two zones: both active, or one active and one in reserve.
 - **A gateway that carries traffic is locked.** Terraform cannot delete or stop its VM until you take the traffic away.
 - **No hidden state.** Every setting is an input, and the plan shows every change.
@@ -16,6 +16,9 @@ through a VM of your own.
 replace. It charges for every GiB that it processes. This module makes sense when that charge is much higher than the price of two
 VMs, or when you need your own software on the gateway. In return you take over the operation: updates, monitoring and
 replacement.
+
+One example: Ubuntu images install security updates by themselves, but do not restart. A new kernel starts to work at the next restart of the VM,
+also after an unplanned one, and it can come to both gateways at the same time.
 
 ## Usage
 
@@ -38,13 +41,20 @@ module "nat_a" {
 }
 ```
 
+If VMs already use the tag, first create the gateway with `route_enabled = false` and check it:
+[The first two gateways](docs/replace-a-gateway.md#the-first-two-gateways).
+
 For the second gateway add a second module block. Both have the same `route_priority`: both are active and share the traffic. The second
 one has a higher number: it is the reserve. Do not use `for_each` or shared values for settings that replace or stop a VM: one change
-would then hit both gateways.
+would then hit both gateways. Give both gateways the same `client_tags` and `client_source_ranges`, and never give a gateway a tag of its clients
+(`instance_tags`).
 
 Examples: [two gateways](examples/two-gateways), [one gateway](examples/single-gateway).
 
-Clients without an external address need only the tag. The image must be a standard Ubuntu server image; the minimal image has no
+A client needs only the tag. Give the tag only to VMs without an external address: other VMs would send their answers to the internet through the
+gateway too, and connections to their own address would break. The network needs its default route to the internet, because the gateways use it.
+
+The image must be a standard Ubuntu server image; the minimal image has no
 `iptables`. The network driver workaround in the [startup script](templates/startup.sh.tftpl) is for the `gve` driver of Ubuntu.
 
 ## Change a gateway
@@ -54,19 +64,22 @@ Clients without an external address need only the tag. The image must be a stand
 | `image`, `zone`, `disk_type`, `extra_startup_script`, `vm_revision`, a new startup script in a module version | new VM with the same addresses |
 | `machine_type`, `service_account_email` | the same VM is stopped and started |
 | `external_ip` | changed on the running VM, all open connections break |
-| `labels`, `metadata`, `instance_tags` | changed on the running VM |
-| `route_priority`, `client_tags`, `dest_ranges` | routes are deleted and created again, clients have no route for some seconds |
+| fewer `client_source_ranges` | these clients have no access through this gateway |
+| `route_priority`, `client_tags`, `dest_ranges` | routes are deleted and created again, clients have no route to this gateway for some seconds |
+| `labels`, `metadata`, `instance_tags`, more `client_source_ranges` | changed on the running VM |
 | `create_external_ip` | the external address is released, see [Take the external address out of the module](docs/replace-a-gateway.md#take-the-external-address-out-of-the-module) |
 | `name`, `network`, `subnetwork`, `internal_ip`, another region | **do not change them**, create a new gateway |
 
-The first three rows need three pull requests: take the traffic away (`route_enabled = false`), change the VM and check it, give the traffic
+The first four rows need three pull requests: take the traffic away (`route_enabled = false`), change the gateway and check it, give the traffic
 back. The steps are in [Replace a gateway](docs/replace-a-gateway.md). For the next two rows change one gateway at a time.
+
+The documents, the policy and the check script are in the repository of the module. Terraform also downloads them to `.terraform/modules/<name>/`.
 
 ## What it does not do
 
-- **No automatic failover for a VM that runs but does not work.** Google Cloud ignores a route only when its VM is stopped or deleted. If the host
-  fails, this takes up to 90 seconds. If the VM runs but does not forward, clients lose this traffic until you stop the VM. Monitor real traffic through
-  each gateway, not only the state of the VM.
+- **No automatic failover for a VM that does not work.** Google Cloud ignores a route only when its VM is stopped or deleted. If the VM runs but does
+  not forward, clients lose the traffic of this gateway until you stop the VM. If the host fails, Google restarts the same VM: it waits up to 90 seconds,
+  and the traffic of this gateway is lost until the VM has started again. Monitor real traffic through each gateway, not only the state of the VM.
 - **No repair.** A deleted VM comes back with the next apply, a stopped VM only when you start it. Every plan warns about a stopped VM.
 - **Open connections break when a client changes the gateway**, because each gateway has its own external address. New connections work.
 - **The lock protects the VM, not the routes and not the external address.** For example, new `client_tags` in both blocks take the routes of both
@@ -82,7 +95,8 @@ back. The steps are in [Replace a gateway](docs/replace-a-gateway.md). For the n
 - **Google APIs** go through the gateway too, because the route covers all addresses. To keep that traffic away from the VM, use
   [Private Google Access](https://cloud.google.com/vpc/docs/configure-private-google-access) with its own routes.
 - **Allow lists.** If other companies allow your external address, reserve it outside of the module and set `external_ip` and
-  `create_external_ip = false`. The module can then never release it. How to take an address out of the module later:
+  `create_external_ip = false`. The module can then never release it. It must be in the region of the gateway and in the network tier of the project
+  (Premium by default). How to take an address out of the module later:
   [Replace a gateway](docs/replace-a-gateway.md#take-the-external-address-out-of-the-module).
 - **Your own software** (metrics, logs, a proxy) goes into `extra_startup_script`. It runs after NAT is ready. An error in it does not stop
   NAT, but it runs as root and can break the machine.

@@ -1,6 +1,9 @@
 # Two active gateways in two zones. For one active gateway and a reserve, give nat_b a higher route_priority.
 #
 # Almost every value is written in both blocks on purpose: one pull request changes one gateway.
+#
+# If VMs already use the client tag, set route_enabled = false in both blocks for the first apply and leave the precondition out.
+# Check both gateways, then switch them on one by one. See docs/replace-a-gateway.md.
 
 terraform {
   required_version = ">= 1.9"

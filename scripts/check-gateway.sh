@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
-# Proves that a gateway VM forwards traffic, before clients use it again (route_enabled is still false).
-# Only a large download from a real client proves it. A known driver problem broke only big forwarded packets: small
-# requests, and all requests from the gateway itself, still worked.
+# Proves that a gateway VM forwards traffic, before clients use it (route_enabled is still false). This needs a large
+# download from a real client: a known driver problem broke only big forwarded packets, and small requests still worked.
 # shellcheck disable=SC2329 # shellcheck does not see that the EXIT trap calls functions
 set -euo pipefail
 
 usage() {
   cat >&2 <<'USAGE'
 Usage: check-gateway.sh NAME --project P --zone Z --client-tag TAG [OPTIONS]
-  --client-tag TAG   network tag of the clients. The VM or node that runs the check must have it.
+  --client-tag TAG   network tag of the clients. The pod must run on a node with it, the script does not choose one.
   --context NAME     kubectl context for the test pod. Default: the current one.
   --namespace NAME   namespace for the test pod. Default: "default".
-  --client COMMAND   instead of a pod: any command that runs a shell script from stdin on a client, for example
-                     "gcloud compute ssh client-1 --zone Z --tunnel-through-iap -- sh"
+  --client COMMAND   instead of a pod, for example if not all nodes have the tag: any command that runs a shell script
+                     from stdin on a client, as "gcloud compute ssh client-1 --zone Z --tunnel-through-iap -- sh"
   --address IP       IPv4 address of speed.cloudflare.com for the check. Default: the first one from DNS.
 Exit code: 0 OK. 1 FAIL, the gateway does not work. 2 ERROR, the check has no answer or could not clean up.
 USAGE
@@ -37,51 +36,59 @@ while (($# > 0)); do
 done
 [[ $name =~ ^[a-z][-a-z0-9]*$ && -n $project && -n $zone && -n $client_tag ]] || usage
 
-route=$name-check
-delete_route=(gcloud compute routes delete "$route" --project "$project" --quiet)
-find_routes() { gcloud compute routes list --project "$project" --filter="$1" --format='value(name)'; }
-
-pod=$name-check-$$
+# The name of the route and of the pod. New for every run: a run must not delete the route of another one.
+check=$name-check-$RANDOM$RANDOM
+delete_route=(gcloud compute routes delete "$check" --project "$project" --quiet)
+find_routes() { gcloud compute routes list --project "$project" --filter="$1" --format='value(name)' | paste -sd' ' -; }
 kubectl=(kubectl --namespace "$namespace")
 [[ -z $context ]] || kubectl+=(--context "$context")
-# Not "run --rm": it keeps the pod when it is killed. "--wait=false": the pod of a lost node is never gone.
-delete_pod=("${kubectl[@]}" delete pod "$pod" --ignore-not-found --now --wait=false)
 
 result=$(mktemp)
-client_pid='' route_may_exist='' pod_may_exist=''
-code=2 text="ERROR: unexpected error, see above"
+client_pid='' route='' code=2 text="ERROR: unexpected error, see above"
 signals=(INT TERM HUP QUIT PIPE)
 
 # Every run ends here: the EXIT trap cleans up and then prints the text.
 finish() { code=$1 text=$2; exit "$code"; }
 
-# Tries again: the API can fail for a moment. If "routes create" has failed, there may be nothing to delete.
+# Ctrl-C must not stop gcloud: the route could still appear, even after the cleanup. gcloud stops also if the signal is
+# ignored, so "set -m" puts it into its own process group: Ctrl-C does not go there.
+change_route() (
+  trap '' "${signals[@]}"
+  set -m
+  "$@" </dev/null >/dev/null &
+  set +m # before "wait": bash 3.2 would take the terminal away from the shell of the user
+  wait $!
+)
+
+# Tries again: the API can fail for a moment. After an error of "routes create" the route can still appear, even later.
 remove_route() {
-  local found
+  echo "Removing the route $check. Please wait, Ctrl-C does not work now."
   for _ in 1 2 3; do
-    "${delete_route[@]}" && return 0 # not only "return": in a trap that is the exit code from before the trap
+    change_route "${delete_route[@]}" && return 0 # "return" alone would use the exit code from before the trap
     sleep 3
   done
-  found=$(find_routes "name~^$route$") && [[ -z $found ]]
+  [[ $route == created ]] && found=$(find_routes "name=$check") && [[ -z $found ]]
 }
 
 cleanup() {
   trap '' "${signals[@]}" # a second Ctrl-C must not stop the cleanup
   set +e
   [[ -z $client_pid ]] || kill "$client_pid" 2>/dev/null
-  if [[ -n $route_may_exist ]]; then
-    echo "Removing the route $route. Please wait, Ctrl-C does not work now."
-    remove_route || code=2 text+="
-ERROR: THE ROUTE $route MAY STILL BE THERE. Clients then reach $address only through $name. Remove it now:
+  [[ -z $route ]] || remove_route || code=2 text+="
+ERROR: THE ROUTE $check MAY STILL BE THERE OR APPEAR LATER. Clients then reach $address only through $name.
+When this VM is stopped or deleted, they cannot reach $address at all: they do not fall back to the other gateway.
+Look for the route now and again in 5 minutes. If it is there, remove it:
+  gcloud compute routes list --project $project --filter name=$check
   ${delete_route[*]}"
-  fi
-  [[ -z $pod_may_exist ]] || "${delete_pod[@]}" # no error if this fails: the pod has a deadline
+  # Not "run --rm": it keeps the pod when it is killed. "--wait=false": the pod of a lost node is never gone.
+  [[ $route != created || -n $client ]] || "${kubectl[@]}" delete pod "$check" --ignore-not-found --now --wait=false
   rm -f "$result"
   echo "$text"
   exit "$code"
 }
 trap cleanup EXIT
 trap 'finish 2 "ERROR: interrupted"' "${signals[@]}"
+trap 'exec 2>/dev/null; finish 2 "ERROR: interrupted"' HUP # the terminal is closed: gcloud fails if it cannot write
 
 # The client gets this on stdin. It must work in BusyBox sh. Progress goes to stderr. stdout has only the RESULT line:
 # the exit code of kubectl does not always tell that the script failed.
@@ -104,7 +111,7 @@ main() {
     [ "$ip" != "$expected" ] || break
     [ "$(date +%s)" -ge "$end" ] || { sleep 3; continue; } # a new route needs some time
     case $code in
-      200) result "ERROR: not through the gateway: the test site sees $ip and not $expected. Has the client the tag?" ;;
+      200) result "ERROR: not through the gateway: the test site sees $ip, not $expected. Is the tag on the VM/node?" ;;
       000) result "FAIL: no connection: $(echo "$answer" | sed -n 's/^curl: //p'). Can the client reach other sites?" ;;
       *) site_error "$code" ;;
     esac
@@ -112,15 +119,13 @@ main() {
   ! echo "$answer" | grep -qxF "client=$gateway" || result "ERROR: the client is the gateway itself, use another one"
 
   for n in $(seq "$downloads"); do
-    # shellcheck disable=SC2046
     set -- $(get --max-time 20 --output /dev/null --write-out '%{http_code} %{size_download} %{speed_download}' \
-      "$site/__down?bytes=$bytes")
-    download="download $n of $downloads has $2 of $bytes bytes, $((${3%.*} / 1000)) kB/s"
+      "$site/__down?bytes=$bytes"; echo " $?")
+    download="download $n of $downloads has $2 of $bytes bytes, $((${3%.*} / 1000)) kB/s, curl exit code $4"
     echo "  HTTP $1, $download" >&2
-    case $1 in
-      200 | 000) [ "$2" = "$bytes" ] || result "FAIL: small requests work, but $download" ;;
-      *) site_error "$1" ;;
-    esac
+    [ "$1 $2 $4" != "200 $bytes 0" ] || continue
+    case $1 in 200 | 000) result "FAIL: small requests work, but $download" ;; esac
+    site_error "$1"
   done
   result "OK: the test site sees $expected, and $downloads downloads of $bytes bytes are complete"
 }
@@ -132,11 +137,11 @@ SCRIPT
 run_client() {
   [[ -z $client ]] || exec bash -c "$client"
   # Fits the restricted Pod Security Standard. The deadline stops the pod even if this script is killed.
-  exec "${kubectl[@]}" run "$pod" -i --quiet --restart=Never --image=curlimages/curl:8.24.0 \
+  exec "${kubectl[@]}" run "$check" -i --quiet --restart=Never --image=curlimages/curl:8.24.0 \
     --override-type=strategic --overrides='{"spec": {
       "activeDeadlineSeconds": 240, "automountServiceAccountToken": false,
       "securityContext": {"runAsNonRoot": true, "runAsUser": 100, "seccompProfile": {"type": "RuntimeDefault"}},
-      "containers": [{"name": "'"$pod"'", "resources": {"requests": {"cpu": "50m", "memory": "32Mi"}},
+      "containers": [{"name": "'"$check"'", "resources": {"requests": {"cpu": "50m", "memory": "32Mi"}},
         "securityContext": {"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}}}]
     }}' --command -- sh
 }
@@ -153,23 +158,28 @@ IFS='|' read -r status internal_ip external_ip network <<<"$vm"
   finish 2 "ERROR: cannot find the address of the test site. Set --address."
 [[ $address =~ ^[0-9]+(\.[0-9]+){3}$ ]] || finish 2 "ERROR: $address is not an IPv4 address. The gateway has no IPv6."
 
-# Two routes to the same address would share the traffic, so another check must not use it either.
-existing=$(find_routes "name~^$route$ OR destRange=$address/32") || finish 2 "ERROR: cannot list the routes of $project"
-[[ -z $existing ]] || finish 2 "ERROR: the route $existing already exists. If a killed check has left it, remove it: \
-'gcloud compute routes delete $existing --project $project'. If not, wait for the other check or set another --address."
+# Two routes to the same address would share the traffic.
+refuse_other_routes() {
+  others=$(find_routes "destRange=$address/32 AND network~/${network##*/}$ AND name!=$check") ||
+    finish 2 "ERROR: cannot list the routes of $project"
+  [[ -z $others ]] || finish 2 "ERROR: $address has another route: $others. A name with '-check-' is from a check. \
+Wait for that check, or if it was killed, remove the route: 'gcloud compute routes delete $others --project $project'. \
+For any other name set another --address."
+}
+refuse_other_routes
 
-echo "Creating the route $route: $address/32 to $name ($internal_ip) for clients with the tag $client_tag."
-echo "For up to 4 minutes all of them reach $address only through $name. It must be an address that they do not need."
-echo "Client: ${client:-pod $pod, namespace $namespace, context: ${context:-current}}"
-route_may_exist=yes
-# Ctrl-C waits until gcloud is done: after a killed gcloud the route can still appear, and later than the cleanup.
-(
-  trap '' "${signals[@]}"
-  gcloud compute routes create "$route" --project "$project" --network "$network" --destination-range "$address/32" \
-    --next-hop-address "$internal_ip" --tags "$client_tag" --description "Temporary, from check-gateway.sh" --quiet
-) >/dev/null || finish 2 "ERROR: cannot create the route $route"
+echo "Creating the route $check: $address/32 to $name ($internal_ip) for clients with the tag $client_tag."
+echo "For up to 5 minutes all of them reach $address only through $name. It must be an address that they do not need."
+echo "Client: ${client:-pod $check, namespace $namespace, context: ${context:-current}}"
+echo "If this script is killed, remove the route: ${delete_route[*]}"
+route=unknown
+change_route gcloud compute routes create "$check" --project "$project" --network "$network" \
+  --destination-range "$address/32" --next-hop-address "$internal_ip" --tags "$client_tag" \
+  --description "Temporary, from check-gateway.sh" --quiet || finish 2 "ERROR: cannot create the route $check"
+route=created
+sleep 15 # another check that has not seen this route can still be creating its own
+refuse_other_routes
 
-[[ -n $client ]] || pod_may_exist=yes
 run_client < <(client_script) >"$result" &
 client_pid=$!
 # Do not wait for the end of the client: a pod with a sidecar never ends.
@@ -183,6 +193,5 @@ verdict=$(sed -n 's/^RESULT //p' "$result" | tail -n 1)
 case $verdict in
   OK:*) finish 0 "$verdict" ;;
   FAIL:*) finish 1 "$verdict" ;;
-  ERROR:*) finish 2 "$verdict" ;;
-  *) finish 2 "ERROR: no result from the client, see its messages above. This says nothing about the gateway." ;;
 esac
+finish 2 "${verdict:-ERROR: no result from the client, see its messages above. This says nothing about the gateway.}"

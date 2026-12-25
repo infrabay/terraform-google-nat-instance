@@ -123,6 +123,38 @@ run "startup_script_belongs_to_the_module" {
   expect_failures = [var.metadata]
 }
 
+run "cloud_init_does_not_change_a_running_vm" {
+  command = plan
+  variables {
+    metadata = { user-data = "#cloud-config" }
+  }
+  expect_failures = [var.metadata]
+}
+
+run "no_destination" {
+  command = plan
+  variables {
+    dest_ranges = []
+  }
+  expect_failures = [var.dest_ranges]
+}
+
+run "destination_with_host_bits" {
+  command = plan
+  variables {
+    dest_ranges = ["0.0.0.0/0", "10.1.2.3/8"]
+  }
+  expect_failures = [var.dest_ranges]
+}
+
+run "destination_without_ipv4" {
+  command = plan
+  variables {
+    dest_ranges = ["::/0"]
+  }
+  expect_failures = [var.dest_ranges]
+}
+
 run "inputs_do_not_break_the_startup_script" {
   command = plan
   variables {

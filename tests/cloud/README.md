@@ -17,7 +17,7 @@ Wrong inputs (`validation` blocks) are tested in `tests/gateway.tftest.hcl`, not
 You need Python 3.9 or newer, Terraform or OpenTofu, and `conftest` or Docker for the policy.
 
 ```bash
-python3 tests/cloud/run.py                                # all cases, about half a minute
+python3 tests/cloud/run.py                                # all cases, about a minute
 python3 tests/cloud/run.py --cli tofu --provider 7.46.2   # --cli can also be a path
 python3 tests/cloud/run.py --case no_change               # one case, can be repeated
 python3 tests/cloud/run.py --no-policy                    # without policy/nat_gateway.rego
@@ -55,13 +55,14 @@ If the provider sends a request that the fake does not know, the error says whic
 
 ## What this cannot prove
 
-- That Google Cloud answers like the fake. It checks which addresses are free or reserved, the lock, and which changes
-  need a stopped VM. Quotas, permissions, slow operations and all other checks are missing: a machine type, an image or
-  a network with a wrong name works here.
-- What happens when Terraform deletes an address that a VM still uses. Google
-  [documents](https://docs.cloud.google.com/vpc/docs/reserve-static-internal-ip-address) that the API allows it and that the
-  VM keeps the address. The fake refuses it, because this is the harder answer: what works with it also works without it.
-  If a case expects this refusal, a second case ends with `_if_used_addresses_can_be_deleted` and sets
-  `t.cloud.refuse_delete_of_used_address = False`.
+- That Google Cloud answers like the fake. It checks which addresses are free or reserved, the network of a subnetwork,
+  the lock, and which changes need a stopped VM. Quotas, permissions, slow operations and all other checks are missing:
+  a machine type or an image with a wrong name works here.
+- What happens when Terraform deletes an address that a VM still uses. Google documents for
+  [internal](https://docs.cloud.google.com/vpc/docs/reserve-static-internal-ip-address) and for
+  [external](https://docs.cloud.google.com/vpc/docs/reserve-static-external-ip-address) addresses that the API allows it and
+  that the VM keeps the address. The fake refuses it, until a test in a real project shows the answer. The refusal hides
+  problems: it stops a wrong change early, and without it the same change goes on and the address is lost. Cases that end
+  with `_if_used_addresses_can_be_deleted` show this: they set `t.cloud.refuse_delete_of_used_address = False`.
 - That packets flow. "Running" is only a word here: no VM boots, and the startup script never runs.
 - How long NAT is down. Only the order of the requests is real, not their time.

@@ -17,6 +17,8 @@ env:
   TERRAFORM_VERSION: 1.17.3
   # renovate: datasource=github-releases depName=opentofu/opentofu extractVersion=^v(?<version>.+)$
   OPENTOFU_VERSION: 1.13.13
+  # renovate: datasource=terraform-provider depName=hashicorp/google
+  GOOGLE_PROVIDER_VERSION: 8.12.0
   # renovate: datasource=github-releases depName=terraform-linters/tflint
   TFLINT_VERSION: v0.66.0
   # renovate: datasource=github-releases depName=gitleaks/gitleaks
@@ -56,9 +58,9 @@ jobs:
       matrix:
         # The newest and the oldest versions that versions.tf allows
         include:
-          - { cli: terraform, version: newest, provider: 8.12.0 }
+          - { cli: terraform, version: newest, provider: newest }
           - { cli: terraform, version: 1.9.0, provider: 7.44.0 }
-          - { cli: tofu, version: newest, provider: 8.12.0 }
+          - { cli: tofu, version: newest, provider: newest }
           - { cli: tofu, version: 1.9.0, provider: 7.44.0 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -74,6 +76,7 @@ jobs:
         with:
           tofu_version: ${{ matrix.version == 'newest' && env.OPENTOFU_VERSION || matrix.version }}
           tofu_wrapper: false
+      # init takes the newest provider. The next step uses the one of the matrix.
       - name: Module and examples
         env:
           CLI: ${{ matrix.cli }}
@@ -87,7 +90,7 @@ jobs:
       - name: Real provider, fake cloud
         env:
           CLI: ${{ matrix.cli }}
-          PROVIDER: ${{ matrix.provider }}
+          PROVIDER: ${{ matrix.provider == 'newest' && env.GOOGLE_PROVIDER_VERSION || matrix.provider }}
         run: python3 tests/cloud/run.py --cli "$CLI" --provider "$PROVIDER"
 
   gitleaks:
