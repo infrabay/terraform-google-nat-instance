@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# "kubectl run" runs the script from stdin here, with the stub of curl. It does not wait for the route.
+{ printf '%q ' kubectl "$@"; echo; } >>"$STATE/calls"
+run_script() { sed 's/^wait=60$/wait=0/' | sh; }
+
+case "$*" in
+  *" delete pod "*) ;;
+  *" run "*)
+    echo $$ >"$STATE/client_pid"
+    case ${POD:-works} in
+      works) run_script ;;
+      stays) run_script; exec /bin/sleep 60 ;; # as a pod with a sidecar
+      hangs) exec /bin/sleep 60 ;;
+      breaks) echo "stub: cannot pull the image" >&2 ;; # exit code 0, as kubectl sometimes does
+    esac
+    ;;
+  *) echo "stub: unexpected command" >&2; exit 64 ;;
+esac

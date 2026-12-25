@@ -1,0 +1,656 @@
+"""The cases. Each one starts from a finished state, changes inputs or the cloud, and compares what happens.
+
+A new case is a function with @case. t is a Case of run.py: see plan(), apply() and expect_cloud() there.
+Every plan() and apply() gets the full inputs, like a pull request: an input that is not there has its default again.
+"""
+
+CASES = []
+
+
+def case(start):
+    """start: "empty", "live" (both gateways have routes) or "drained" (nat_b has route_enabled = false)."""
+    return lambda function: CASES.append((function.__name__, start, function))
+
+
+VM_A, VM_B = "nat_a.instance.gateway", "nat_b.instance.gateway"
+ROUTE_A, ROUTE_B = 'nat_a.route.clients["0.0.0.0/0"]', 'nat_b.route.clients["0.0.0.0/0"]'
+FIREWALL_A, FIREWALL_B = "nat_a.firewall.clients", "nat_b.firewall.clients"
+INTERNAL_A, INTERNAL_B = "nat_a.address.internal", "nat_b.address.internal"
+EXTERNAL_A, EXTERNAL_B = "nat_a.address.external[0]", "nat_b.address.external[0]"
+ALL_A = [VM_A, ROUTE_A, FIREWALL_A, INTERNAL_A, EXTERNAL_A]
+ALL_B = [VM_B, ROUTE_B, FIREWALL_B, INTERNAL_B, EXTERNAL_B]
+
+BOTH_VMS = ["nat-a", "nat-b"]
+BOTH_ROUTES = ["nat-a-0-0-0-0-0", "nat-b-0-0-0-0-0"]
+
+DRAINED = {"route_enabled": False}
+NEW_IMAGE = {"image": "projects/ubuntu-os-cloud/global/images/ubuntu-2604-resolute-arm64-v20260201"}
+NEW_REVISION = {"vm_revision": "2026-01-01"}
+BIGGER = {"machine_type": "c4a-standard-2"}
+SERVICE_ACCOUNT = {"service_account_email": "nat@example-project.iam.gserviceaccount.com"}
+OTHER_SUBNETWORK = {"subnetwork": "other"}
+NEW_PLACE = {"subnetwork": "other", "internal_ip": "10.0.1.12"}
+ANY_INTERNAL_IP = {"internal_ip": None}
+ADDRESS_OF_THE_CALLER = {"create_external_ip": False, "external_ip": "203.0.113.200"}
+
+NEW_VM = ["delete instances/nat-b", "insert instances/nat-b"]
+NEW_VM_AND_INTERNAL_ADDRESS = [
+    "delete instances/nat-b",
+    "delete addresses/nat-b-internal",
+    "insert addresses/nat-b-internal",
+    "setLabels addresses/nat-b-internal",
+    "insert instances/nat-b",
+]
+
+# Messages of policy/nat_gateway.rego
+CUTS_TRAFFIC_A = "module.nat_a: the plan deletes or stops a VM that has routes"
+CUTS_TRAFFIC_B = "module.nat_b: the plan deletes or stops a VM that has routes"
+UNCHECKED_VM_A = "module.nat_a: a new VM would get traffic before anybody has checked it"
+UNCHECKED_VM_B = "module.nat_b: a new VM would get traffic before anybody has checked it"
+STILL_LOCKED_B = "module.nat_b: the VM is still locked in the state"
+LOST_ADDRESS_A = "module.nat_a.google_compute_address.external[0]: the external address"
+LOST_ADDRESS_B = "module.nat_b.google_compute_address.external[0]: the external address"
+NO_GATEWAY_LEFT = "No running gateway keeps its route for 0.0.0.0/0"
+
+# Errors of the provider and of Google Cloud
+VM_IS_LOCKED = "Deletion Protection is enabled"
+STOP_NOT_ALLOWED = "please set allow_stopping_for_update = true"
+ADDRESS_IN_USE = "resourceInUseByAnotherResource"
+
+
+# The normal way
+
+
+@case("live")
+def no_change(t):
+    t.plan({})
+
+
+@case("live")
+def replace_a_gateway_in_three_steps(t):
+    t.apply(
+        {ROUTE_B: "delete", VM_B: "update"},
+        b=DRAINED,
+        requests=["delete routes/nat-b-0-0-0-0-0", "setDeletionProtection instances/nat-b"],
+    )
+    t.apply({VM_B: "replace"}, b=DRAINED | NEW_IMAGE, requests=NEW_VM)
+    t.apply(
+        {VM_B: "update", ROUTE_B: "create"},
+        b=NEW_IMAGE,
+        requests=["setDeletionProtection instances/nat-b", "insert routes/nat-b-0-0-0-0-0"],
+    )
+    t.plan({}, b=NEW_IMAGE)
+
+
+@case("empty")
+def first_create(t):
+    everything = {resource: "create" for resource in ALL_A + ALL_B}
+    t.plan(everything, policy=[UNCHECKED_VM_A, UNCHECKED_VM_B])
+
+    # The precondition of the caller does not allow two drained gateways, also not at the start
+    t.plan(None, a=DRAINED, b=DRAINED, error="No NAT gateway would have routes")
+    del everything[ROUTE_A], everything[ROUTE_B]
+    t.apply(
+        everything,
+        a=DRAINED,
+        b=DRAINED,
+        precondition=False,
+        order=["insert addresses/nat-b-internal", "insert instances/nat-b"],
+    )
+    t.apply({VM_A: "update", ROUTE_A: "create", VM_B: "update", ROUTE_B: "create"})
+    t.plan({})
+
+
+@case("live")
+def destroy(t):
+    everything = {resource: "delete" for resource in ALL_A + ALL_B}
+    firewalls = [
+        "module.nat_a.google_compute_firewall.clients: the firewall rule of a gateway with routes would be deleted",
+        "module.nat_b.google_compute_firewall.clients: the firewall rule of a gateway with routes would be deleted",
+    ]
+    t.apply(
+        everything,
+        destroy=True,
+        policy=[CUTS_TRAFFIC_A, CUTS_TRAFFIC_B, NO_GATEWAY_LEFT, LOST_ADDRESS_A, LOST_ADDRESS_B, *firewalls],
+        error=VM_IS_LOCKED,
+    )
+    t.expect_cloud(instances=BOTH_VMS, routes=[])
+
+    # The right way: drain first
+    t.apply(None, a=DRAINED, b=DRAINED, precondition=False)
+    del everything[ROUTE_A], everything[ROUTE_B]
+    t.apply(
+        everything,
+        destroy=True,
+        a=DRAINED,
+        b=DRAINED,
+        precondition=False,
+        policy=[LOST_ADDRESS_A, LOST_ADDRESS_B],
+        order=["delete instances/nat-b", "delete addresses/nat-b-internal"],
+    )
+    t.expect_cloud(instances=[], routes=[], addresses=[], firewalls=[], disks=[])
+
+
+# What the module builds
+
+
+@case("live")
+def inputs_reach_the_cloud(t):
+    inputs = SERVICE_ACCOUNT | {
+        "client_source_ranges": ["10.0.8.0/22"],
+        "dest_ranges": ["198.51.100.0/24"],
+        "instance_tags": ["more"],
+        "labels": {"team": "network"},
+        "metadata": {"key": "value"},
+        "route_priority": 900,
+    }
+    t.apply(None, b=inputs | DRAINED)
+    t.apply(None, b=inputs)
+    t.plan({}, b=inputs)
+
+    t.expect_fields("instances/nat-b", {
+        "canIpForward": True,
+        "deletionProtection": True,
+        "labels.team": "network",
+        "metadata.items.0": {"key": "key", "value": "value"},
+        "networkInterfaces.0.networkIP": "10.0.0.12",
+        "networkInterfaces.0.accessConfigs.0.natIP": t.cloud.get("addresses/nat-b-external")["address"],
+        "serviceAccounts.0.email": "nat@example-project.iam.gserviceaccount.com",
+        "tags.items": ["more", "nat-b"],
+    })
+    t.expect_fields("firewalls/nat-b-clients", {
+        "allowed": [{"IPProtocol": "all"}],
+        "sourceRanges": ["10.0.8.0/22"],
+        "sourceTags": ["use-nat"],
+        "targetTags": ["nat-b"],
+    })
+    t.expect_fields("routes/nat-b-198-51-100-0-24", {
+        "destRange": "198.51.100.0/24",
+        "nextHopIp": "10.0.0.12",
+        "priority": 900,
+        "tags": ["use-nat"],
+    })
+
+
+@case("live")
+def routes_wait_for_the_vm_and_the_firewall(t):
+    """Every other case only sees a missing dependency if the request before the route is slow."""
+    t.expect_dependencies("nat_b.route.clients", [VM_B, FIREWALL_B, INTERNAL_B, "nat_b.address.external"])
+
+
+# Changes of the VM
+
+
+@case("drained")
+def changes_that_build_a_new_vm(t):
+    t.plan({VM_B: "replace"}, b=DRAINED | {"zone": "europe-west1-d"})
+    t.plan({VM_B: "replace"}, b=DRAINED | {"disk_type": "pd-balanced"})
+    t.plan({VM_B: "replace"}, b=DRAINED | {"extra_startup_script": "echo extra"})
+    t.apply({VM_B: "replace"}, b=DRAINED | NEW_REVISION, requests=NEW_VM)
+
+
+@case("drained")
+def changes_that_stop_the_vm(t):
+    t.apply(
+        {VM_B: "update"},
+        b=DRAINED | BIGGER,
+        requests=["stop instances/nat-b", "setMachineType instances/nat-b", "start instances/nat-b"],
+    )
+    t.apply(
+        {VM_B: "update"},
+        b=DRAINED | BIGGER | SERVICE_ACCOUNT,
+        requests=["stop instances/nat-b", "setServiceAccount instances/nat-b", "start instances/nat-b"],
+    )
+
+
+@case("live")
+def changes_on_the_running_vm(t):
+    t.apply(
+        {VM_B: "update"},
+        b={"labels": {"team": "network"}, "metadata": {"key": "value"}, "instance_tags": ["more"]},
+        requests=["setMetadata instances/nat-b", "setTags instances/nat-b", "setLabels instances/nat-b"],
+    )
+
+
+@case("live")
+def changes_that_would_stop_a_live_vm(t):
+    t.apply({VM_B: "update"}, b=BIGGER, policy=[CUTS_TRAFFIC_B], error=STOP_NOT_ALLOWED, requests=[])
+    t.apply({VM_B: "update"}, b=SERVICE_ACCOUNT, policy=[CUTS_TRAFFIC_B], error=STOP_NOT_ALLOWED, requests=[])
+    t.plan({})
+
+
+@case("live")
+def shared_image_change(t):
+    """The lock is the last barrier when nobody runs the policy."""
+    t.apply(
+        {VM_A: "replace", VM_B: "replace"},
+        both=NEW_IMAGE,
+        policy=[CUTS_TRAFFIC_A, CUTS_TRAFFIC_B],
+        error=VM_IS_LOCKED,
+        requests=[],
+    )
+    t.expect_cloud(instances=BOTH_VMS, routes=BOTH_ROUTES)
+    t.plan({})
+
+
+@case("drained")
+def shared_image_change_with_one_drained_gateway(t):
+    t.apply(
+        {VM_A: "replace", VM_B: "replace"},
+        both=NEW_IMAGE,
+        b=DRAINED,
+        policy=[CUTS_TRAFFIC_A],
+        error=VM_IS_LOCKED,
+        requests=NEW_VM,
+    )
+    t.expect_cloud(instances=BOTH_VMS, routes=["nat-a-0-0-0-0-0"])
+
+
+@case("drained")
+def image_family(t):
+    """A newer image in the family does not replace the VM, but every new VM gets it."""
+    family = DRAINED | {"image": "projects/ubuntu-os-cloud/global/images/family/ubuntu-2604-lts-arm64"}
+    t.plan({}, b=family)
+    t.apply({VM_B: "replace"}, b=family | NEW_REVISION, requests=NEW_VM)
+    t.expect_fields("disks/nat-b", {"sourceImage": "https://www.googleapis.com/compute/v1/" + NEW_IMAGE["image"]})
+    t.plan({}, b=family | NEW_REVISION)
+
+
+# Steps that are joined in one change
+
+
+@case("live")
+def drain_and_replace_in_one_change(t):
+    t.apply(
+        {ROUTE_B: "delete", VM_B: "replace"},
+        b=DRAINED | NEW_IMAGE,
+        policy=[CUTS_TRAFFIC_B],
+        error=VM_IS_LOCKED,
+        requests=["delete routes/nat-b-0-0-0-0-0"],
+    )
+    t.expect_cloud(instances=BOTH_VMS, routes=["nat-a-0-0-0-0-0"])
+
+    # The same change again does not help. The way out: only drain, then replace.
+    t.plan({VM_B: "replace"}, b=DRAINED | NEW_IMAGE, policy=[STILL_LOCKED_B])
+    t.apply({VM_B: "update"}, b=DRAINED, requests=["setDeletionProtection instances/nat-b"])
+    t.apply({VM_B: "replace"}, b=DRAINED | NEW_IMAGE)
+
+
+@case("drained")
+def replace_and_routes_on_in_one_change(t):
+    t.apply(
+        {VM_B: "replace", ROUTE_B: "create"},
+        b=NEW_IMAGE,
+        policy=[UNCHECKED_VM_B],
+        requests=["delete instances/nat-b", "insert instances/nat-b", "insert routes/nat-b-0-0-0-0-0"],
+    )
+
+
+@case("drained")
+def swap_in_one_change(t):
+    """Terraform does not know that one gateway must be ready before the other one is drained."""
+    t.plan({ROUTE_A: "delete", VM_A: "update", ROUTE_B: "create", VM_B: "update"}, a=DRAINED, policy=[NO_GATEWAY_LEFT])
+
+
+@case("drained")
+def both_gateways_drained(t):
+    t.plan(None, a=DRAINED, b=DRAINED, error="No NAT gateway would have routes")
+    t.plan({ROUTE_A: "delete", VM_A: "update"}, a=DRAINED, b=DRAINED, precondition=False, policy=[NO_GATEWAY_LEFT])
+
+
+@case("live")
+def unlocked_gateway(t):
+    """deletion_protection = false: one change replaces the VM, and the route stays."""
+    unlocked = {"deletion_protection": False}
+    t.apply({VM_B: "update"}, b=unlocked, requests=["setDeletionProtection instances/nat-b"])
+    t.apply({VM_B: "replace"}, b=unlocked | NEW_IMAGE, policy=[CUTS_TRAFFIC_B], requests=NEW_VM)
+
+
+# Failures and work by hand
+
+
+@case("live")
+def vm_deleted_by_hand(t):
+    t.cloud.delete_vm("nat-b")
+    t.plan({VM_B: "create"}, policy=[UNCHECKED_VM_B])
+    t.plan({VM_B: "create"}, b=NEW_IMAGE, policy=[UNCHECKED_VM_B])
+    t.apply(
+        {ROUTE_B: "delete", VM_B: "create"},
+        b=DRAINED,
+        requests=["delete routes/nat-b-0-0-0-0-0", "insert instances/nat-b"],
+    )
+    t.apply({VM_B: "update", ROUTE_B: "create"})
+
+
+@case("live")
+def vm_stopped_by_hand(t):
+    t.cloud.stop_vm("nat-b")
+    stopped = "nat-b: the VM is TERMINATED, so this gateway carries no traffic"
+    t.apply({}, warning=stopped, requests=[])
+    t.plan({ROUTE_A: "delete", VM_A: "update"}, a=DRAINED, warning=stopped, policy=[NO_GATEWAY_LEFT])
+
+    # The way out without a start by hand: drain, then a new VM
+    t.apply({ROUTE_B: "delete", VM_B: "update"}, b=DRAINED, warning=stopped)
+    t.plan(
+        {VM_B: "update", ROUTE_B: "create"},
+        warning=stopped,
+        policy=["module.nat_b: the VM is TERMINATED, routes to it would carry no traffic"],
+    )
+    t.apply({VM_B: "replace"}, b=DRAINED | NEW_REVISION)
+    t.apply({VM_B: "update", ROUTE_B: "create"}, b=NEW_REVISION)
+
+
+@case("live")
+def both_vms_stopped_by_hand(t):
+    t.cloud.stop_vm("nat-a")
+    t.cloud.stop_vm("nat-b")
+    t.plan({}, warning="nat-a: the VM is TERMINATED")
+    # Nothing to lose: the routes of a stopped VM carry no traffic
+    t.plan({ROUTE_B: "delete", VM_B: "update"}, b=DRAINED, warning="nat-b: the VM is TERMINATED")
+
+
+@case("drained")
+def partner_stops_while_the_other_gateway_is_drained(t):
+    """The way back must be open: the routes of nat_b can be switched on again."""
+    t.cloud.stop_vm("nat-a")
+    t.apply({VM_B: "update", ROUTE_B: "create"}, warning="nat-a: the VM is TERMINATED")
+
+
+@case("drained")
+def new_vm_fails_after_the_delete(t):
+    t.cloud.failures["insert instances/nat-b"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+    t.apply(
+        {VM_B: "replace"},
+        b=DRAINED | NEW_IMAGE | {"machine_type": "c4a-standard-4"},
+        error="ZONE_RESOURCE_POOL_EXHAUSTED",
+        requests=["delete instances/nat-b", "insert instances/nat-b (failed)"],
+    )
+    t.expect_cloud(instances=["nat-a"], routes=["nat-a-0-0-0-0-0"])
+    t.apply({VM_B: "create"}, b=DRAINED | NEW_IMAGE | BIGGER, requests=["insert instances/nat-b"])
+    t.apply({VM_B: "update", ROUTE_B: "create"}, b=NEW_IMAGE | BIGGER)
+
+
+@case("drained")
+def vm_does_not_start_with_a_new_machine_type(t):
+    t.cloud.failures["start instances/nat-b"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+    t.apply({VM_B: "update"}, b=DRAINED | BIGGER, error="ZONE_RESOURCE_POOL_EXHAUSTED")
+
+    # The next apply does not start it, only a new VM or a start by hand helps
+    t.apply({}, b=DRAINED | BIGGER, warning="nat-b: the VM is TERMINATED", requests=[])
+    t.apply({VM_B: "replace"}, b=DRAINED | NEW_REVISION)
+    t.plan({}, b=DRAINED | NEW_REVISION)
+
+
+# Network
+
+
+@case("live")
+def changes_of_the_routes(t):
+    tags = {"client_tags": ["use-nat", "more"]}
+    t.plan(
+        {ROUTE_A: "replace", FIREWALL_A: "update", ROUTE_B: "replace", FIREWALL_B: "update"},
+        both=tags,
+        policy=[NO_GATEWAY_LEFT],
+    )
+    t.plan({ROUTE_B: "replace", FIREWALL_B: "update"}, b=tags)
+    t.plan({ROUTE_B: "replace"}, b={"route_priority": 900})
+
+
+@case("live")
+def shared_subnetwork_change(t):
+    """The provider wants to move the VMs, but the old addresses are in use."""
+    t.apply(
+        {INTERNAL_A: "replace", VM_A: "update", INTERNAL_B: "replace", VM_B: "update"},
+        both=OTHER_SUBNETWORK,
+        policy=[CUTS_TRAFFIC_A, CUTS_TRAFFIC_B],
+        error=ADDRESS_IN_USE,
+        requests=["delete addresses/nat-a-internal (refused)", "delete addresses/nat-b-internal (refused)"],
+    )
+    t.expect_cloud(instances=BOTH_VMS, routes=BOTH_ROUTES)
+    t.plan({})
+
+
+@case("live")
+def shared_subnetwork_change_if_used_addresses_can_be_deleted(t):
+    """With a fixed internal_ip the routes stay, and the revert reserves the same addresses again."""
+    t.cloud.refuse_delete_of_used_address = False
+    t.apply(
+        {INTERNAL_A: "replace", VM_A: "update", INTERNAL_B: "replace", VM_B: "update"},
+        both=OTHER_SUBNETWORK,
+        policy=[CUTS_TRAFFIC_A, CUTS_TRAFFIC_B],
+        error="outside of the range",
+    )
+    t.expect_cloud(instances=BOTH_VMS, routes=BOTH_ROUTES, addresses=["nat-a-external", "nat-b-external"])
+    t.apply({INTERNAL_A: "create", INTERNAL_B: "create"})
+    t.plan({})
+
+
+@case("live")
+def shared_subnetwork_change_without_fixed_internal_ip(t):
+    """The new address is not known, so the routes are deleted before the apply fails. The revert brings them back."""
+    t.plan({}, both=ANY_INTERNAL_IP)
+    t.apply(
+        {INTERNAL_A: "replace", VM_A: "update", ROUTE_A: "replace", INTERNAL_B: "replace", VM_B: "update", ROUTE_B: "replace"},
+        both=ANY_INTERNAL_IP | OTHER_SUBNETWORK,
+        policy=[CUTS_TRAFFIC_A, CUTS_TRAFFIC_B, NO_GATEWAY_LEFT],
+        error=ADDRESS_IN_USE,
+    )
+    t.expect_cloud(instances=BOTH_VMS, routes=[])
+    t.apply({ROUTE_A: "create", ROUTE_B: "create"}, both=ANY_INTERNAL_IP)
+
+
+@case("live")
+def shared_subnetwork_change_without_fixed_internal_ip_if_used_addresses_can_be_deleted(t):
+    """The worst one: the revert gets other addresses and does not work. The way out: set the addresses of the VMs."""
+    t.cloud.refuse_delete_of_used_address = False
+    t.apply(
+        {INTERNAL_A: "replace", VM_A: "update", ROUTE_A: "replace", INTERNAL_B: "replace", VM_B: "update", ROUTE_B: "replace"},
+        both=ANY_INTERNAL_IP | OTHER_SUBNETWORK,
+        policy=[CUTS_TRAFFIC_A, CUTS_TRAFFIC_B, NO_GATEWAY_LEFT],
+        error=STOP_NOT_ALLOWED,
+    )
+    t.expect_cloud(instances=BOTH_VMS, routes=[])
+    t.apply(None, both=ANY_INTERNAL_IP, error="Provider produced inconsistent final plan")
+    t.expect_cloud(instances=BOTH_VMS, routes=[])
+
+    fixed = {INTERNAL_A: "replace", ROUTE_A: "create", INTERNAL_B: "replace", ROUTE_B: "create"}
+    t.apply(fixed, a={"internal_ip": "10.0.0.11"}, b={"internal_ip": "10.0.0.12"})
+    t.plan({})
+
+
+@case("drained")
+def subnetwork_of_a_drained_gateway(t):
+    """It needs a new VM: only this deletes the VM before its address."""
+    t.apply({INTERNAL_B: "replace", VM_B: "update"}, b=DRAINED | NEW_PLACE, error=ADDRESS_IN_USE)
+    t.apply(
+        {INTERNAL_B: "replace", VM_B: "replace"},
+        b=DRAINED | NEW_PLACE | NEW_REVISION,
+        requests=NEW_VM_AND_INTERNAL_ADDRESS,
+    )
+
+
+@case("drained")
+def subnetwork_of_a_drained_gateway_if_used_addresses_can_be_deleted(t):
+    t.cloud.refuse_delete_of_used_address = False
+    t.apply(
+        {INTERNAL_B: "replace", VM_B: "update"},
+        b=DRAINED | NEW_PLACE,
+        requests=[
+            "delete addresses/nat-b-internal",
+            "insert addresses/nat-b-internal",
+            "setLabels addresses/nat-b-internal",
+            "stop instances/nat-b",
+            "updateNetworkInterface instances/nat-b",
+            "start instances/nat-b",
+        ],
+    )
+    t.plan({}, b=DRAINED | NEW_PLACE)
+
+
+@case("live")
+def internal_ip_of_a_live_gateway(t):
+    t.apply(
+        {INTERNAL_B: "replace", VM_B: "replace", ROUTE_B: "replace"},
+        b={"internal_ip": "10.0.0.99"},
+        policy=[CUTS_TRAFFIC_B],
+        error=VM_IS_LOCKED,
+        requests=["delete routes/nat-b-0-0-0-0-0"],
+    )
+    t.apply({ROUTE_B: "create"})
+
+
+@case("drained")
+def internal_ip_of_a_drained_gateway(t):
+    t.apply(
+        {INTERNAL_B: "replace", VM_B: "replace"},
+        b=DRAINED | {"internal_ip": "10.0.0.99"},
+        requests=NEW_VM_AND_INTERNAL_ADDRESS,
+    )
+
+
+@case("live")
+def external_address_moves_to_the_caller(t):
+    t.add_file("case.tf", """
+        resource "google_compute_address" "nat_b" {
+          name   = "nat-b-external"
+          region = "europe-west1"
+        }
+        moved {
+          from = module.nat_b.google_compute_address.external[0]
+          to   = google_compute_address.nat_b
+        }
+    """)
+    t.add_file("case_override.tf", """
+        module "nat_b" {
+          create_external_ip = false
+          external_ip        = google_compute_address.nat_b.address
+        }
+    """)
+    t.apply({"address.nat_b": "move"}, requests=[])
+    t.plan({})
+
+
+@case("drained")
+def external_address_of_the_module_is_replaced_by_another_one(t):
+    """The old address is lost, and it is in use until the VM is deleted. So it also needs a new VM."""
+    t.cloud.reserve_external_address("allowed", "203.0.113.200")
+    other = DRAINED | ADDRESS_OF_THE_CALLER
+    t.apply({EXTERNAL_B: "delete", VM_B: "update"}, b=other, policy=[LOST_ADDRESS_B], error=ADDRESS_IN_USE)
+    t.apply(
+        {EXTERNAL_B: "delete", VM_B: "replace"},
+        b=other | NEW_REVISION,
+        policy=[LOST_ADDRESS_B],
+        requests=["delete instances/nat-b", "delete addresses/nat-b-external", "insert instances/nat-b"],
+    )
+
+
+@case("live")
+def external_address_of_a_live_gateway_if_used_addresses_can_be_deleted(t):
+    """The lock does not protect the address: only the policy sees that it is lost."""
+    t.cloud.refuse_delete_of_used_address = False
+    t.cloud.reserve_external_address("allowed", "203.0.113.200")
+    t.apply(
+        {EXTERNAL_B: "delete", VM_B: "update"},
+        b=ADDRESS_OF_THE_CALLER,
+        policy=[CUTS_TRAFFIC_B, LOST_ADDRESS_B],
+        requests=[
+            "delete addresses/nat-b-external",
+            "deleteAccessConfig instances/nat-b",
+            "addAccessConfig instances/nat-b",
+        ],
+    )
+
+
+@case("empty")
+def external_ip_of_a_live_gateway(t):
+    """It changes on the running VM, but the policy does not allow it for a gateway with routes."""
+    t.cloud.reserve_external_address("old", "203.0.113.200")
+    t.cloud.reserve_external_address("new", "203.0.113.201")
+    t.apply(None, b=ADDRESS_OF_THE_CALLER)
+    t.apply(
+        {VM_B: "update"},
+        b=ADDRESS_OF_THE_CALLER | {"external_ip": "203.0.113.201"},
+        policy=[CUTS_TRAFFIC_B],
+        requests=["deleteAccessConfig instances/nat-b", "addAccessConfig instances/nat-b"],
+    )
+
+
+@case("live")
+def external_address_is_forgotten(t):
+    """Google Cloud would give the VM an address that changes with every new VM."""
+    t.plan(None, b={"create_external_ip": False}, error="Set either create_external_ip = true or external_ip")
+
+
+@case("live")
+def existing_gateway_is_imported(t):
+    t.run("state", "rm", "module.nat_b")
+    t.add_file("case.tf", """
+        import {
+          to = module.nat_b.google_compute_address.internal
+          id = "projects/example-project/regions/europe-west1/addresses/nat-b-internal"
+        }
+        import {
+          to = module.nat_b.google_compute_address.external[0]
+          id = "projects/example-project/regions/europe-west1/addresses/nat-b-external"
+        }
+        import {
+          to = module.nat_b.google_compute_instance.gateway
+          id = "projects/example-project/zones/europe-west1-c/instances/nat-b"
+        }
+        import {
+          to = module.nat_b.google_compute_firewall.clients
+          id = "projects/example-project/global/firewalls/nat-b-clients"
+        }
+        import {
+          to = module.nat_b.google_compute_route.clients["0.0.0.0/0"]
+          id = "projects/example-project/global/routes/nat-b-0-0-0-0-0"
+        }
+    """)
+    t.apply({VM_B: "update", INTERNAL_B: "update", EXTERNAL_B: "update"})
+    t.plan({})
+
+
+# Configuration of the caller
+
+
+@case("drained")
+def caller_with_create_before_destroy_reads_an_output(t):
+    t.add_file("case.tf", """
+        resource "terraform_data" "consumer" {
+          input = module.nat_b.internal_ip
+          lifecycle { create_before_destroy = true }
+        }
+    """)
+    t.apply({VM_B: "replace", "terraform_data.consumer": "create"}, b=DRAINED | NEW_IMAGE, requests=NEW_VM)
+
+
+@case("drained")
+def caller_with_create_before_destroy_depends_on_the_module(t):
+    t.add_file("case.tf", """
+        resource "terraform_data" "consumer" {
+          depends_on = [module.nat_b]
+          lifecycle { create_before_destroy = true }
+        }
+    """)
+    t.apply(
+        {VM_B: "replace, create first", "terraform_data.consumer": "create"},
+        b=DRAINED | NEW_IMAGE,
+        policy=["module.nat_b: the new VM would be created before the old one is deleted"],
+        error="already exists",
+        requests=["insert instances/nat-b (refused)"],
+    )
+    t.expect_cloud(instances=BOTH_VMS)
+
+
+@case("empty")
+def partner_in_another_project(t):
+    t.apply(None, a={"project_id": "other-project"})
+    t.plan({ROUTE_B: "delete", VM_B: "update"}, a={"project_id": "other-project"}, b=DRAINED, policy=[NO_GATEWAY_LEFT])
+
+
+@case("live")
+def partner_with_other_traffic(t):
+    """nat_a cannot take over from nat_b if its routes are for other clients, destinations or networks."""
+    for a in ({"client_tags": ["others"]}, {"dest_ranges": ["198.51.100.0/24"]}, {"network": "other"}):
+        t.apply(None, a=a)
+        t.plan({ROUTE_B: "delete", VM_B: "update"}, a=a, b=DRAINED, policy=[NO_GATEWAY_LEFT])

@@ -1,0 +1,165 @@
+variable "name" {
+  description = "Name of the gateway. Also the prefix of its addresses, routes and firewall rule, and its network tag."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-z]([-a-z0-9]{0,40}[a-z0-9])?$", var.name))
+    error_message = "Use up to 42 characters: small letters, digits and hyphens, a letter first. The names of the routes get a suffix."
+  }
+}
+
+variable "project_id" {
+  description = "Project of all resources. Default: the project of the provider."
+  type        = string
+  default     = null
+}
+
+variable "zone" {
+  description = "Zone of the VM. A change replaces the VM."
+  type        = string
+}
+
+variable "network" {
+  description = "Name or self link of the VPC network."
+  type        = string
+}
+
+variable "subnetwork" {
+  description = "Self link of the subnetwork of the VM."
+  type        = string
+}
+
+variable "internal_ip" {
+  description = "Internal address that the module reserves. Default: Google Cloud picks one. Set it in production: a mistake can then be reverted, see docs/replace-a-gateway.md."
+  type        = string
+  default     = null
+}
+
+variable "external_ip" {
+  description = "External address that already exists, for example one on allow lists. Needs create_external_ip = false."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.create_external_ip == (var.external_ip == null)
+    error_message = "Set either create_external_ip = true or external_ip."
+  }
+}
+
+variable "create_external_ip" {
+  description = "The module reserves a new external address."
+  type        = bool
+  default     = true
+}
+
+variable "machine_type" {
+  description = "Machine type. A change stops and starts the VM, so it needs route_enabled = false first."
+  type        = string
+}
+
+variable "image" {
+  description = "Boot image (Debian or Ubuntu). A change replaces the VM. Pin a version: a family gives a recreated VM the newest image."
+  type        = string
+}
+
+variable "disk_type" {
+  description = "Boot disk type. A change replaces the VM. Default: Google picks one that fits the machine type."
+  type        = string
+  default     = null
+}
+
+variable "client_tags" {
+  description = "Network tags of the VMs that use this gateway."
+  type        = list(string)
+
+  validation {
+    condition     = length(var.client_tags) > 0
+    error_message = "Set at least one client tag: a route without tags also catches the traffic of the gateways."
+  }
+}
+
+variable "client_source_ranges" {
+  description = "More source ranges for the firewall rule, for example GKE Pod ranges."
+  type        = list(string)
+  default     = []
+}
+
+variable "instance_tags" {
+  description = "More network tags for the VM."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = length(setintersection(concat([var.name], var.instance_tags), var.client_tags)) == 0
+    error_message = "A gateway must not be a client: two gateways would send traffic to each other in a loop."
+  }
+}
+
+variable "dest_ranges" {
+  description = "Destinations that go through this gateway."
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+}
+
+variable "route_priority" {
+  description = "Equal in two gateways: both are active. Different: the lower number is active, the other one is the reserve."
+  type        = number
+  default     = 800
+}
+
+variable "route_enabled" {
+  description = "false removes the routes (drain) and unlocks the VM. While true, a change that deletes or stops the VM fails."
+  type        = bool
+  default     = true
+}
+
+variable "deletion_protection" {
+  description = "Lock the VM while route_enabled = true. false: one gateway or a test, a change may replace the VM at once, NAT is down until it is ready."
+  type        = bool
+  default     = true
+}
+
+variable "vm_revision" {
+  description = "Any text, for example a date. A change replaces the VM, even if nothing else changes."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = !strcontains(var.vm_revision, "\n")
+    error_message = "Use one line: it is a comment in the startup script."
+  }
+}
+
+variable "extra_startup_script" {
+  description = "Bash code that runs as root after the NAT setup, on every boot. A change replaces the VM."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = !contains(split("\n", var.extra_startup_script), "EXTRA_STARTUP_SCRIPT")
+    error_message = "A line with only EXTRA_STARTUP_SCRIPT would end the script too early."
+  }
+}
+
+variable "metadata" {
+  description = "Metadata of the VM, without startup-script."
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition     = length(setintersection(keys(var.metadata), ["startup-script", "startup-script-url"])) == 0
+    error_message = "Use extra_startup_script instead."
+  }
+}
+
+variable "labels" {
+  description = "Labels of the VM."
+  type        = map(string)
+  default     = {}
+}
+
+variable "service_account_email" {
+  description = "Service account of the VM. Default: none."
+  type        = string
+  default     = null
+}

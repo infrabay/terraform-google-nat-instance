@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# The project has one VM and at most one route: the file $STATE/route.
+{ printf '%q ' gcloud "$@"; echo; } >>"$STATE/calls"
+network=https://www.googleapis.com/compute/v1/projects/example-project/global/networks/main
+
+create_route() {
+  [[ ${SLOW:-} == create ]] || { touch "$STATE/route"; return; }
+  # The route appears after 3 seconds, also if gcloud is killed before.
+  (trap '' INT; /bin/sleep 3; touch "$STATE/route") &
+  echo yes >"$STATE/creating"
+  wait
+}
+
+delete_route() {
+  [[ ${SLOW:-} != delete ]] || { echo yes >"$STATE/deleting"; /bin/sleep 1; }
+  rm "$STATE/route"
+}
+
+case "$*" in
+  "compute instances describe "*) echo "${VM_STATUS:-RUNNING}|10.0.0.2|${VM_ADDRESS-203.0.113.2}|$network" ;;
+  "compute routes list "*) [[ ! -e $STATE/route ]] || echo nat-a-check ;;
+  "compute routes create "*) [[ -z ${CREATE_FAILS:-} ]] && create_route ;;
+  "compute routes delete "*) [[ -z ${DELETE_FAILS:-} ]] && delete_route ;;
+  *) echo "stub: unexpected command" >&2; exit 64 ;;
+esac
