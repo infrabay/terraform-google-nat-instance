@@ -893,3 +893,39 @@ def partner_with_other_traffic(t):
     for a in ({"client_tags": ["others"]}, {"dest_ranges": ["198.51.100.0/24"]}):
         t.apply(None, a=a)
         t.plan({ROUTE_B: "delete", VM_B: "update"}, a=a, b=DRAINED, policy=[NO_GATEWAY_LEFT])
+
+
+@case("live")
+def three_gateways(t):
+    """One gateway that stays is enough for the policy, also if two others go away. It does not know how large it is."""
+    nat_c = """
+        module "nat_c" {{
+          source        = "./module"
+          name          = "nat-c"
+          zone          = "europe-west1-b"
+          network       = "main"
+          subnetwork    = "main"
+          machine_type  = "c4a-standard-1"
+          image         = "projects/ubuntu-os-cloud/global/images/ubuntu-2604-resolute-arm64-v20260101"
+          client_tags   = ["use-nat"]
+          route_enabled = {}
+        }}
+    """
+    vm_c, route_c = VM_A.replace("nat_a", "nat_c"), ROUTE_A.replace("nat_a", "nat_c")
+    t.add_file("case.tf", nat_c.format("false"))
+    t.run("get")
+    t.apply({resource.replace("nat_a", "nat_c"): "create" for resource in ALL_A if resource != ROUTE_A})
+    t.add_file("case.tf", nat_c.format("true"))
+    t.apply({vm_c: "update", route_c: "create"})
+
+    drain_a_and_b = {ROUTE_A: "delete", VM_A: "update", ROUTE_B: "delete", VM_B: "update"}
+    t.plan(drain_a_and_b, a=DRAINED, b=DRAINED, precondition=False)
+    t.add_file("case.tf", nat_c.format("false"))
+    drain_all = drain_a_and_b | {route_c: "delete", vm_c: "update"}
+    t.plan(drain_all, a=DRAINED, b=DRAINED, precondition=False, policy=[NO_GATEWAY_LEFT])
+
+    t.add_file("case.tf", nat_c.format("true"))
+    t.cloud.stop_vm("nat-a")
+    t.plan({ROUTE_B: "delete", VM_B: "update"}, b=DRAINED, warning="nat-a: the VM is TERMINATED")
+    t.cloud.stop_vm("nat-c")
+    t.plan({ROUTE_B: "delete", VM_B: "update"}, b=DRAINED, warning="nat-c: the VM is TERMINATED", policy=[NO_GATEWAY_LEFT])

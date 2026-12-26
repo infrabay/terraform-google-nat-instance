@@ -1,7 +1,7 @@
 # Rules for the plan
 
 `nat_gateway.rego` reads a Terraform plan and refuses changes that would take clients off the internet. The module cannot do this itself, because one
-module call does not see the other gateway. Run it with [Conftest](https://www.conftest.dev):
+module call does not see the other gateways. Run it with [Conftest](https://www.conftest.dev):
 
 ```sh
 terraform plan -out=plan.bin
@@ -36,11 +36,12 @@ It also refuses some changes that can be fine. Look at the plan and make an exce
 - to remove the last gateway, or its last client tag;
 - to remove a gateway with an external address that the module created, if nobody needs the address any more;
 - to remove a source range that no client uses any more, or to cut a range into smaller ones, while the gateway has routes;
-- to change or drain a gateway when the other one has a larger range in `dest_ranges` and not exactly the same one.
+- to change or drain a gateway when the others have a larger range in `dest_ranges` and not exactly the same one.
 
 It does not see
 
 - a VM that runs but does not forward traffic;
-- different `client_source_ranges` on the two gateways. If both are active, clients in a range that only one gateway lets in lose the connections that go to
-  the other one. If one is a reserve, they lose all of them when it takes over;
-- different `dest_ranges` on the two gateways. See [Usage](../README.md#usage).
+- whether the gateways that stay are large enough for all the traffic. With three gateways it allows a plan that takes two of them away;
+- different `client_source_ranges` on the gateways. If all are active, clients in a range that only one gateway lets in lose the connections that go to
+  the others. If one is a reserve, they lose all of them when it takes over;
+- different `dest_ranges` on the gateways. See [Usage](../README.md#usage).

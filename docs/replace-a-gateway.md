@@ -1,6 +1,7 @@
 # Replace a gateway
 
 Example: a new image for `nat_b`. The other gateway, `nat_a`, must work and must be large enough for all the traffic.
+With more than two gateways the steps are the same: one gateway after the other.
 
 Do it at a quiet time. Connections that are open through `nat_b` break in step 1, and some connections break again in step 3.
 With an active gateway and a reserve, start with the reserve: it has no traffic, and you see first if the change is good.

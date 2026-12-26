@@ -1,4 +1,4 @@
-# Rules for the plan of a pair of NAT gateways (terraform show -json plan.bin).
+# Rules for the plan of two or more NAT gateways (terraform show -json plan.bin).
 # The one idea: while one gateway changes, every destination stays on another gateway that does not change.
 # A gateway is a call of this module: a VM "gateway" and an address "internal", with their routes and firewall rules.
 # Nothing else counts. For example, a VPN server also forwards packets, but it can be a client of the gateways.
@@ -150,7 +150,7 @@ deny contains msg if {
 
 deny contains msg if {
 	some key in (removed - kept)
-	msg := sprintf("No running gateway keeps the traffic to %s. Change one gateway per pull request. If the other one is stopped or its firewall rule is not as in the code, repair it first.", [key])
+	msg := sprintf("No running gateway keeps the traffic to %s. Change one gateway per pull request. If another one is stopped or its firewall rule is not as in the code, repair it first.", [key])
 }
 
 deny contains msg if {

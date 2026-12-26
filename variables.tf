@@ -112,7 +112,7 @@ variable "dest_ranges" {
 }
 
 variable "route_priority" {
-  description = "Equal in two gateways: both are active. Different: the lower number is active, the other one is the reserve."
+  description = "Gateways with the same number are all active and share the traffic. A gateway with a higher number is a reserve."
   type        = number
   default     = 800
 

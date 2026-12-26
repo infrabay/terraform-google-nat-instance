@@ -4,7 +4,7 @@ A Terraform and OpenTofu module for a self-managed NAT gateway in Google Cloud: 
 through a VM of your own.
 
 - **One module call is one gateway**: a VM with a static internal and a static external address, its firewall rules and its routes.
-- **Two gateways** in one zone or in two zones: both active, or one active and one in reserve.
+- **Two or more gateways** in one zone or in different zones: all active, or some active and some in reserve.
 - **A gateway that carries traffic is locked.** Terraform cannot delete or stop its VM until you take the traffic away.
 - **No hidden state.** Every setting is an input, and the plan shows every change.
 
@@ -18,7 +18,7 @@ VMs, or when you need your own software on the gateway. In return you take over 
 replacement.
 
 One example: Ubuntu images install security updates by themselves, but do not restart. A new kernel starts to work at the next restart of the VM,
-also after an unplanned one, and it can come to both gateways at the same time.
+also after an unplanned one, and it can come to all gateways at the same time.
 
 ## Usage
 
@@ -44,14 +44,17 @@ module "nat_a" {
 If VMs already use the tag, or if you use the [policy](policy), first create the gateway with `route_enabled = false` and check it:
 [The first two gateways](docs/replace-a-gateway.md#the-first-two-gateways).
 
-For the second gateway add a second module block. Both have the same `route_priority`: both are active and share the traffic. The second
-one has a higher number: it is the reserve. Both numbers must be lower than 1000: the default route of the network to the internet has 1000 and wins
+Add one more module block for each additional gateway. Gateways with the same `route_priority` are all active and share the traffic. A gateway with a higher
+number is a reserve. All numbers must be lower than 1000: the default route of the network to the internet has 1000 and wins
 against all higher numbers. Do not use `for_each` or shared values for settings that replace or stop a VM: one change
-would then hit both gateways.
+would then hit all gateways.
 
-Give both gateways the same `client_tags`, `client_source_ranges` and `dest_ranges`. If only one gateway has a small range such as `198.51.100.0/24`, the other
-one does not take over: Google Cloud uses the most specific route also when its VM is stopped, and drops the traffic. Never give a gateway a tag of its
+Give all gateways the same `client_tags`, `client_source_ranges` and `dest_ranges`. If only one gateway has a small range such as `198.51.100.0/24`, the others
+do not take over: Google Cloud uses the most specific route also when its VM is stopped, and drops the traffic. Never give a gateway a tag of its
 clients (`instance_tags`).
+
+The number of gateways has no limit in the module. While one gateway is away, the others must be large enough for all the traffic. Every gateway needs one route
+for each range in `dest_ranges`, and Google Cloud has a [quota](https://cloud.google.com/vpc/docs/quota) for the static routes of a network.
 
 Examples: [two gateways](examples/two-gateways), [one gateway](examples/single-gateway).
 
@@ -88,8 +91,10 @@ The documents, the policy and the check script are in the repository of the modu
   Monitor real traffic through each gateway, not only the state of the VM.
 - **No repair.** A deleted VM comes back with the next apply, a stopped VM only when you start it. Every plan warns about a stopped VM.
 - **Open connections break when a client changes the gateway**, because each gateway has its own external address. New connections work.
-- **The lock protects the VM, not the routes and not the external address.** For example, new `client_tags` in both blocks take the routes of both
-  gateways away in one apply. The [policy](policy) finds this in the plan. Use it if you have two gateways in production.
+  When you add a gateway or take one away, Google Cloud [divides the connections again](https://cloud.google.com/vpc/docs/routes): connections through the
+  other gateways can break too.
+- **The lock protects the VM, not the routes and not the external address.** For example, new `client_tags` in all blocks take the routes of all
+  gateways away in one apply. The [policy](policy) finds this in the plan. Use it if you have two or more gateways in production.
 - One external address has at most about 64,000 connections at the same time to one address and port on the internet.
 - Traffic between zones [costs money](https://cloud.google.com/vpc/network-pricing). Put the gateways in the zone of the clients if you can.
 - No Shared VPC, IPv6 or other operating systems yet.
@@ -100,7 +105,7 @@ The documents, the policy and the check script are in the repository of the modu
   add the Pod range to `client_source_ranges`.
 - **Google APIs** go through the gateway too, because the route covers all addresses. To keep that traffic away from the VM, use
   [Private Google Access](https://cloud.google.com/vpc/docs/configure-private-google-access) with its own routes.
-- **Allow lists.** If other companies allow your external address, reserve it outside of the module and set `external_ip` and
+- **Allow lists.** If other companies allow your external addresses, they need the address of every gateway. Reserve each one outside of the module and set `external_ip` and
   `create_external_ip = false`. The module can then never release it. It must be in the project and in the region of the gateway, and in the network tier of
   the project (Premium by default). How to take an address out of the module later:
   [Replace a gateway](docs/replace-a-gateway.md#take-the-external-address-out-of-the-module).
