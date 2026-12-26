@@ -46,8 +46,8 @@ need it. Do not create another route to the test address while the check runs: t
 | Result | Meaning |
 |---|---|
 | `OK` | The internet sees the address of `nat-b`, and all downloads are complete. |
-| `FAIL` | The traffic does not get through. The gateway does not work, or the client has no tag, or it is slower than 10 Mbit/s. |
-| `ERROR` | The check has no answer, for example because the test site has a limit or another check uses the address. |
+| `FAIL` | The traffic does not get through. The gateway does not work, or the client has no tag and no other way to the internet, or it is slower than 10 Mbit/s. |
+| `ERROR` | The check has no answer, for example because the client has no tag and uses another way to the internet, the test site has a limit, or another check uses the address. |
 
 If the output ends with two `gcloud` commands, the script could not remove the route, or it does not know if the route exists. Run the first command now and
 again in 5 minutes: it shows only the route of this run. If the route is there, run the second one. A forgotten route is dangerous: when `nat-b` is stopped,

@@ -118,7 +118,7 @@ variable "route_priority" {
 
   validation {
     condition     = var.route_priority >= 0 && var.route_priority < 1000
-    error_message = "Use a number from 0 to 999. The default route of a network to the internet has 1000, it would win and clients would lose the internet."
+    error_message = "Use a number from 0 to 999. The default route of a network to the internet has 1000 and wins against all higher numbers: clients would lose the internet."
   }
 }
 

@@ -109,11 +109,19 @@ removed contains key if {
 	some key in traffic(r.change.before)
 }
 
+# Another module can have the names of a gateway, for example a VPN server. Its firewall is closed for the clients.
+lets_in(gateway, tag) if {
+	some rule in changes("google_compute_firewall")
+	rule.module_address == gateway
+	tag in sources(rule.change.before, "source_tags")
+}
+
 kept contains key if {
 	some r in routes
 	r.change.actions == ["no-op"]
 	running(r.module_address)
 	not firewall_changes(r.module_address)
+	every tag in r.change.before.tags { lets_in(r.module_address, tag) }
 	some key in traffic(r.change.before)
 }
 

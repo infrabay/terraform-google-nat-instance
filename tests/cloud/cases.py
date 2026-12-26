@@ -802,6 +802,58 @@ def vpn_server_in_another_module(t):
     t.plan({"vpn.instance.gateway": "create", "vpn.route.vpn": "create"})
 
 
+@case("live")
+def vpn_server_with_the_names_of_a_gateway(t):
+    """The policy takes it for a gateway. But its firewall is closed for the clients of nat_b, so it cannot take over."""
+    t.cloud.reserve_external_address("office", "203.0.113.200")
+    t.add_file("case.tf", 'module "vpn" { source = "./vpn" }')
+    t.add_file("vpn/main.tf", """
+        resource "google_compute_address" "internal" {
+          name         = "vpn"
+          region       = "europe-west1"
+          address_type = "INTERNAL"
+          subnetwork   = "main"
+        }
+        resource "google_compute_instance" "gateway" {
+          name           = "vpn"
+          zone           = "europe-west1-b"
+          machine_type   = "e2-small"
+          can_ip_forward = true
+          boot_disk {
+            initialize_params { image = "projects/debian-cloud/global/images/debian-13" }
+          }
+          network_interface {
+            subnetwork = "main"
+            network_ip = google_compute_address.internal.address
+            access_config { nat_ip = "203.0.113.200" }
+          }
+        }
+        resource "google_compute_firewall" "clients" {
+          name        = "vpn"
+          network     = "main"
+          source_tags = ["office"]
+          allow { protocol = "all" }
+        }
+        resource "google_compute_route" "clients" {
+          name        = "vpn"
+          network     = "main"
+          dest_range  = "0.0.0.0/0"
+          priority    = 900
+          tags        = ["use-nat"]
+          next_hop_ip = google_compute_address.internal.address
+        }
+    """)
+    t.run("get")
+    t.apply(None)
+    t.cloud.stop_vm("nat-a")
+    t.plan(
+        {ROUTE_B: "delete", VM_B: "update"},
+        b=DRAINED,
+        warning="nat-a: the VM is TERMINATED",
+        policy=[NO_GATEWAY_LEFT],
+    )
+
+
 @case("empty")
 def network_that_is_not_known_before_the_apply(t):
     """The first apply also creates the network. The check for a loop then takes it for the same network."""

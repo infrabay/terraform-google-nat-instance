@@ -28,7 +28,8 @@ It refuses a plan that
 - has network tags of a gateway that are not known before the apply.
 
 A gateway is a module call with a VM named `gateway` and an address named `internal`, as in this module. Other VMs that forward packets, for example a VPN
-server, do not count.
+server, do not count. If another module has both names, the rules check it like a gateway, but it can keep the traffic of a gateway only if its firewall
+lets in the same client tags.
 
 It also refuses some changes that can be fine. Look at the plan and make an exception by hand
 

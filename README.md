@@ -45,8 +45,8 @@ If VMs already use the tag, or if you use the [policy](policy), first create the
 [The first two gateways](docs/replace-a-gateway.md#the-first-two-gateways).
 
 For the second gateway add a second module block. Both have the same `route_priority`: both are active and share the traffic. The second
-one has a higher number: it is the reserve. Both numbers must be lower than 1000, because the default route of the network to the internet has 1000 and
-would win. Do not use `for_each` or shared values for settings that replace or stop a VM: one change
+one has a higher number: it is the reserve. Both numbers must be lower than 1000: the default route of the network to the internet has 1000 and wins
+against all higher numbers. Do not use `for_each` or shared values for settings that replace or stop a VM: one change
 would then hit both gateways.
 
 Give both gateways the same `client_tags`, `client_source_ranges` and `dest_ranges`. If only one gateway has a small range such as `198.51.100.0/24`, the other

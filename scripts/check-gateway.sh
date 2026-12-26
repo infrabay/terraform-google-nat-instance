@@ -50,8 +50,9 @@ finish() { code=$1 text=$2; exit "$code"; }
 # The text for a route of somebody else. $1: its name, a tab, its description.
 other_route() {
   case $1 in
-    *"from check-gateway.sh"*) echo "ERROR: another check uses this address: $1. Wait 5 minutes. If its route is still \
-there, the check was killed. Then remove the route: gcloud compute routes delete ${1%%$'\t'*} --project $project" ;;
+    *"from check-gateway.sh"*) echo "ERROR: another check uses this address: $1. Wait 5 minutes and try again. If you \
+then see the same run number, the check was killed. Then remove the route: \
+gcloud compute routes delete ${1%%$'\t'*} --project $project" ;;
     *) echo "ERROR: a route that is not from a check is in the way: $1. Set another --address." ;;
   esac
 }
