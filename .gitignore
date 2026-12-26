@@ -3,6 +3,8 @@
 *.tfstate
 *.tfstate.*
 *.tfplan
+plan.bin
+plan.json
 *.tfvars
 crash.log
 __pycache__/
