@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# vm_revision: ${vm_revision}
+#
+# NAT gateway. The guest agent runs this script on every boot, and it is safe to run it again on a working gateway.
+# Needs the standard Ubuntu server image: iptables and ethtool are in it. The minimal image has no iptables.
+set -euo pipefail
+
+# On disk and not only "sysctl -w": the image has ip_forward=0 in 60-gce-network-security.conf, and Ubuntu 26.04 applies
+# all these files again when systemd or procps is upgraded. The name must sort after the file of the image.
+echo net.ipv4.ip_forward=1 >/etc/sysctl.d/99-nat-gateway.conf
+
+cat >/usr/local/sbin/nat-gateway <<'NAT_GATEWAY'
+#!/usr/bin/env bash
+# Everything that makes this machine a NAT gateway. Written by the startup script, started by nat-gateway.service.
+set -euo pipefail
+
+# Connection table. The default of the kernel is small for a gateway (65536 with up to 4 GB of memory), and a full table
+# drops new connections. One connection takes 384 bytes. Allow one per 2 KiB of memory: a full table then takes 19 % of it.
+max=$(awk '/^MemTotal:/ { print int($2 / 2) }' /proc/meminfo)
+modprobe nf_conntrack || true
+sysctl -q -w net.netfilter.nf_conntrack_buckets=$((max / 4)) net.netfilter.nf_conntrack_max="$max" ||
+  echo "WARNING: the size of the connection table is not set" >&2
+
+# The network card: the only interface with a device behind it
+nic=$(basename "$(dirname /sys/class/net/*/device)")
+[[ -e "/sys/class/net/$nic" ]] || { echo "ERROR: no network card found, there is no NAT" >&2; exit 1; }
+
+# The gve driver merges received packets in hardware by default since Ubuntu kernel 7.0.0-1017 (7.0.0-1016 on 26.04).
+# A merged packet that is forwarded leaves with a wrong TCP checksum: TCP connects, but TLS hangs. So this comes before
+# the NAT rule. Remove it when the kernel has "gve: fix checksum state and gso_segs of HW-GRO packets", see
+# https://github.com/GoogleCloudPlatform/compute-virtual-ethernet-linux/issues/103
+ethtool -K "$nic" rx-gro-hw off ||
+  echo "WARNING: could not turn off rx-gro-hw on $nic, forwarded traffic can be lost" >&2
+
+iptables -t nat -C POSTROUTING -o "$nic" -j MASQUERADE 2>/dev/null ||
+  iptables -t nat -A POSTROUTING -o "$nic" -j MASQUERADE
+
+# Last, so that no connection is tracked without NAT
+sysctl -q -w net.ipv4.ip_forward=1
+NAT_GATEWAY
+chmod 0755 /usr/local/sbin/nat-gateway
+
+# After a reboot NAT is ready before the network starts. It does not wait for the metadata server, the guest agent and
+# all other services, as this script does. cloud-init-local uses the network card first, so it must be done.
+cat >/etc/systemd/system/nat-gateway.service <<'NAT_GATEWAY'
+[Unit]
+Description=NAT gateway
+DefaultDependencies=no
+After=local-fs.target systemd-sysctl.service cloud-init-local.service
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nat-gateway
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target
+NAT_GATEWAY
+systemctl daemon-reload
+systemctl enable nat-gateway.service
+systemctl restart nat-gateway.service
+%{ if extra_startup_script != "" ~}
+
+# The gve driver drops the link for a moment after ethtool, and the machine can lose its default route for some seconds.
+# NAT does not need this pause, but the commands below may need the network.
+sleep 2
+for _ in {1..30}; do
+  [[ -z "$(ip route show default)" ]] || break
+  sleep 1
+done
+
+# Extra commands: last, and in their own process. NAT already works, and an error here does not change it.
+cat >/usr/local/sbin/nat-gateway-extra <<'EXTRA_STARTUP_SCRIPT'
+${extra_startup_script}
+EXTRA_STARTUP_SCRIPT
+bash /usr/local/sbin/nat-gateway-extra
+%{ endif ~}
